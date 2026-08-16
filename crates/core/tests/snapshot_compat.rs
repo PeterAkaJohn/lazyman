@@ -94,3 +94,28 @@ fn a_second_solve_must_be_verified_again() {
         "the PR must not be updated before the new commit passes: {effects:?}"
     );
 }
+
+/// REGRESSION: replacing the `verify_passed` bool with `verified_head` meant an existing
+/// snapshot's open PRs had no verified commit — and `recover` runs `check_invariants`, so
+/// the daemon would panic on startup, restart, and panic again. A bricked deployment,
+/// caused by a field rename. Such issues re-verify instead.
+#[test]
+fn an_open_pr_from_the_boolean_era_reverifies_instead_of_panicking() {
+    const OLD: &str = r#"{
+      "cursor": 4, "now_ms": 1755357000000,
+      "issues": { "4": {
+        "id": 4, "title": "Add a flag", "state": "PrOpen", "verdict": "Easy",
+        "spec_version": 1, "verify_passed": true, "verified_once": true,
+        "pr": 8, "head": "abc123", "failures": 0, "inflight_since": 1755356000000
+      }}
+    }"#;
+
+    let w: World = serde_json::from_str(OLD).expect("old snapshot must deserialise");
+    let (recovered, effects) = World::recover(w);
+    assert_eq!(recovered.issues[&4].state, lazyman_core::State::Verifying);
+    assert_eq!(recovered.issues[&4].pr, Some(8), "the PR must not be forgotten");
+    assert!(
+        effects.iter().any(|e| matches!(e, lazyman_core::Effect::Verify(4))),
+        "it must be re-verified, got {effects:?}"
+    );
+}

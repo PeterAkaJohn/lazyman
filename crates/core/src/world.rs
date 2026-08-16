@@ -68,8 +68,9 @@ impl State {
             // Verifying -> Solving: a requirements edit landed mid-verification, so the
             // work has to be redone against the new spec.
             Verifying => matches!(next, PrOpen | VerifyFailed | Verifying | Solving),
-            // A requirements edit re-plans an already-open PR.
-            PrOpen => next == Solving,
+            // A requirements edit re-plans an already-open PR; and a PR whose commit is
+            // no longer the verified one goes back through verification.
+            PrOpen => matches!(next, Solving | Verifying),
             VerifyFailed => matches!(next, Solving | Triaging),
             // Only a human gets an issue out of quarantine, and only back to the start.
             // Nothing automatic may do this — the counter exists to stop a poisoned issue
@@ -230,6 +231,22 @@ impl World {
     pub fn recover(snap: Snapshot) -> (World, Vec<Effect>) {
         let mut w = snap;
         let mut out = Vec::new();
+
+        // Repair before asserting. A snapshot written by a binary that tracked
+        // verification as a boolean has no `verified_head`, so every open PR in it would
+        // trip I2 the moment `check_invariants` runs below — the daemon would panic on
+        // startup, restart, and panic again. Crashing on a real invariant violation is
+        // the design (rule 2); crashing because an older snapshot lacks a field is a
+        // bricked deployment. Such an issue goes back through verification instead.
+        for id in w.issues.keys().copied().collect::<Vec<_>>() {
+            let iss = &w.issues[&id];
+            if iss.state == State::PrOpen && (iss.verified_head.is_none() || iss.verified_head != iss.head)
+            {
+                w.set_state(id, State::Verifying);
+                out.extend(w.drive(id));
+            }
+        }
+
         for id in w.issues.keys().copied().collect::<Vec<_>>() {
             let st = w.issues[&id].state;
             if st.is_inflight() {
