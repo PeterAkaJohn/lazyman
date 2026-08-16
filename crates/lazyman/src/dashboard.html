@@ -185,7 +185,9 @@ async function open(id, issue) {
   if (!r.ok) { alert(await r.text()); return; }
   const { version, md } = await r.json();
   editing = id; baseVersion = version;
-  $('editor').style.display = '';
+  // 'block', not '': the stylesheet sets #editor{display:none}, and clearing the inline
+  // style just falls back to that rule, so the panel could never appear.
+  $('editor').style.display = 'block';
   $('editorTitle').textContent = `#${id} ${issue ? issue.title : ''}`;
   $('editorVer').textContent = `v${version}`;
   $('editorMsg').textContent = '';

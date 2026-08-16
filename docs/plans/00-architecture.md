@@ -607,6 +607,40 @@ updates the PR body, logs who changed what.
 Auth for v1: one shared token in env, a one-field login, cookie. Internal use only.
 `ponytail: shared token — real identity needed before a client ever logs in.`
 
+**Status: shipped, verified live.** Most of this phase turned out to be already built:
+the core has understood `SpecEdited` since phase 0, so what was missing was the write
+path, not the behaviour. Editing #9 (in `PlanOk`) invalidated the approved plan, posted
+`plan-stale`, and **re-closed the CI gate** — `lazyman check 9` went from passing to
+"its plan is not approved (plan-stale)". The phases compose.
+
+**One textarea, not CRUD over checkboxes.** The spec format was built to be read and
+written by hand and the parser already round-trips it, so the whole document is the edit
+surface. Far less code, and strictly more capable.
+
+**The version is set server-side**, never taken from the submitted document — otherwise a
+stale or hand-typed number defeats the conflict check. A 409 returns the current text so
+the loser can merge rather than silently lose their edit.
+
+**Auth authenticates access, not identity.** A shared token in an `HttpOnly` cookie,
+compared in constant time; the name is self-declared and exists for attribution in the
+audit trail. With no `LAZYMAN_DASHBOARD_TOKEN` set, editing is **off** rather than open —
+an unconfigured deployment defaulting to world-writable requirements is how internal tools
+end up public.
+
+**Three bugs found by exercising it, none of which the API tests would have caught:**
+
+1. Saving went through `parse` + `render`, and `render` only knows four sections — so a
+   human who added `## Notes from the client` would watch it vanish on save with nothing
+   to tell them. In a phase whose entire premise is people editing this file, that is data
+   loss, not a formatting quirk. `SPEC-VERSION` is now substituted in place.
+2. `seen_replies` lived only in memory, so **every restart re-fired triage or grading on
+   every parked issue** — a paid model session each, and a re-grade of a plan whose own
+   feedback had just said "reply with an updated plan". Now persisted.
+3. The editor panel could never appear: the stylesheet sets `#editor{display:none}` and
+   the code set `style.display = ''`, which *clears* the inline override and falls back to
+   that rule. Found by clicking the thing, not by testing the endpoint — every API call
+   behind it was already green.
+
 ### Phase 5 — `lazyman chat <issue>`
 The developer argues with the PR from the CLI — resumes the stored session, refutes the
 approach, or proposes their own. Claude revises and pushes.

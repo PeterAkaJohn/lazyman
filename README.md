@@ -4,7 +4,7 @@ A daemon that watches a repo's issues, decides which ones actually need a develo
 does the ones that don't, and refuses to let the ones that do start until someone has
 thought them through.
 
-**Status: phase 3 shipped.** The EASY path runs unattended, end to end: Claude reads
+**Status: phase 4 shipped.** The EASY path runs unattended, end to end: Claude reads
 the repo, classifies the issue, writes a spec, makes the change, runs the spec's own
 checks, and opens a pull request — but only if those checks pass. Unclear issues get
 questions instead; hard ones get parked for a plan.
@@ -104,6 +104,25 @@ Fails the build on an unticked criterion, on a missing spec, and on a HARD issue
 latest plan verdict is not an approval. Needs a token and nothing else — no daemon, no
 database. Wire it up with `.github/workflows/lazyman.yml` and mark it required in branch
 protection, or it is decoration again.
+
+## Editing requirements
+
+The dashboard can rewrite an issue's spec, and the core already knew what that means:
+
+```
+edit while Solving   → queued, applied when the run finishes
+edit while PrOpen    → branch rewound and re-planned; a developer's own commits
+                       are never discarded, the push is refused instead
+edit while PlanOk    → the approved plan is invalidated, and CI closes again
+```
+
+Optimistic concurrency on `SPEC-VERSION`: a conflicting save gets a 409 and the current
+text to merge against, rather than silently overwriting someone. Every change is recorded
+with who made it.
+
+Editing is **off** until `LAZYMAN_DASHBOARD_TOKEN` is set. The token authenticates access,
+not identity — the name is self-declared, for attribution. Real identity is needed before
+a client ever logs in.
 
 ## Calibration
 
