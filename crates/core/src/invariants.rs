@@ -16,12 +16,16 @@ impl World {
         for (id, iss) in &self.issues {
             assert_eq!(*id, iss.id, "issue map key {id} disagrees with issue {}", iss.id);
 
-            // The live `verify_passed` flag is deliberately NOT asserted here: a
-            // requirements edit arriving while a PR is being opened clears it, and that
-            // is correct behaviour, not a violation. The durable form below is the real
-            // guard.
+            // I2, point-in-time — the strong form. An open PR holds the exact commit
+            // that passed verification, not merely a commit from an issue that once did.
             if iss.state == State::PrOpen {
                 assert!(iss.pr.is_some(), "issue {id} is PrOpen with no PR number");
+                assert!(
+                    iss.verified_head.is_some() && iss.verified_head == iss.head,
+                    "I2: issue {id} has an open PR at {:?}, but {:?} is what passed verification",
+                    iss.head,
+                    iss.verified_head
+                );
             }
 
             // I2, durable form — a PR that exists was earned, whatever the issue is

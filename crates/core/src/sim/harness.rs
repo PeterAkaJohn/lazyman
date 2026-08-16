@@ -187,9 +187,12 @@ impl Sim {
 
             Effect::OpenPr { issue, head, .. } => {
                 // I2, checked at the exact moment it matters.
+                let iss = &w.issues[&issue];
                 assert!(
-                    w.issues[&issue].verify_passed,
-                    "I2: OpenPr emitted for issue {issue} without a passing verification"
+                    iss.verified_head.is_some() && iss.verified_head == iss.head,
+                    "I2: OpenPr for issue {issue} at {:?}, but {:?} is what passed verification",
+                    iss.head,
+                    iss.verified_head
                 );
                 if let Some(pr) = self.prs.get(&head) {
                     sometimes!("PR create found existing branch");

@@ -90,8 +90,16 @@ pub struct Issue {
     pub state: State,
     pub verdict: Option<Verdict>,
     pub spec_version: u32,
-    /// Verification passed for the *current* spec version. Cleared by a requirements edit.
-    pub verify_passed: bool,
+    /// The commit that passed verification, if the current one has.
+    ///
+    /// A commit, not a boolean. As a `bool` this said "something passed once", which is
+    /// not the question — the question is whether *this* commit passed. `lazyman chat`
+    /// found the difference in production: a second solve produced a new commit, the flag
+    /// was still true from the first, and the PR was updated with code that had never
+    /// been verified. Every invariant still held, because they all asked the boolean.
+    /// Tying it to a sha makes that unrepresentable.
+    #[serde(default)]
+    pub verified_head: Option<Sha>,
     /// Verification passed at least once, ever. Never cleared.
     ///
     /// I2 needs both: the point-in-time form (never open a PR while failing) and this
@@ -255,8 +263,9 @@ impl World {
             State::Triaging => Effect::Triage(id),
             State::Solving => Effect::Solve { issue: id, expect_head: iss.head.clone() },
             State::Verifying => {
-                // I2 in the making: verification precedes the PR, never follows it.
-                if iss.verify_passed {
+                // I2 in the making: verification precedes the PR, never follows it —
+                // and it must be THIS commit that passed, not merely a previous one.
+                if iss.verified_head.is_some() && iss.verified_head == iss.head {
                     Effect::OpenPr {
                         issue: id,
                         head: iss.branch(),
@@ -363,7 +372,7 @@ impl World {
                         state: State::New,
                         verdict: None,
                         spec_version: 0,
-                        verify_passed: false,
+                        verified_head: None,
                         verified_once: false,
                         pr: None,
                         head: None,
@@ -474,7 +483,11 @@ impl World {
                 }
                 match head {
                     Some(sha) => {
-                        self.issues.get_mut(&id).unwrap().head = Some(sha);
+                        let iss = self.issues.get_mut(&id).unwrap();
+                        iss.head = Some(sha);
+                        // A new commit voids the old verification, whatever produced it —
+                        // a chat, a requirements edit, or a retry.
+                        iss.verified_head = None;
                         self.set_state(id, State::Verifying);
                         let mut out = self.drive(id);
                         out.push(Effect::Persist);
@@ -496,9 +509,9 @@ impl World {
                 }
                 if passed {
                     let iss = self.issues.get_mut(&id).unwrap();
-                    iss.verify_passed = true;
+                    iss.verified_head = iss.head.clone();
                     iss.verified_once = true;
-                    // Still Verifying; drive() now emits OpenPr because verify_passed.
+                    // Still Verifying; drive() now emits OpenPr for this exact commit.
                     let mut out = self.drive(id);
                     out.push(Effect::Persist);
                     out
@@ -523,16 +536,22 @@ impl World {
                     assert_eq!(existing, pr, "I1: second PR {pr} opened for issue {id}");
                     return Vec::new();
                 }
-                // I2, durable form. Deliberately NOT `verify_passed`: this event can
+                // I2, durable form. Deliberately NOT `verified_head`: this event can
                 // arrive after a requirements edit has already invalidated the live flag,
                 // and the PR was still legitimately earned when it was opened.
                 assert!(iss.verified_once, "I2: PR opened for issue {id} that never passed verification");
 
-                let was_verifying = iss.state == State::Verifying;
+                // Being in Verifying is not enough: this event can be a redelivery from
+                // an earlier round, arriving after a re-solve has already put a NEW,
+                // unverified commit on the branch. Declaring the PR open there would mean
+                // an open PR whose code never passed a check.
+                let verified_now = iss.verified_head.is_some() && iss.verified_head == iss.head;
+                let settled = iss.state == State::Verifying && verified_now;
+
                 // Record the number even when the event is stale — losing track of a PR
                 // that exists at the forge is how a second one gets opened.
                 self.issues.get_mut(&id).unwrap().pr = Some(pr);
-                if was_verifying {
+                if settled {
                     self.set_state(id, State::PrOpen);
                 }
                 vec![Effect::Persist]
@@ -553,7 +572,7 @@ impl World {
                 let branch = iss.branch();
                 let iss = self.issues.get_mut(&id).unwrap();
                 iss.spec_version = version;
-                iss.verify_passed = false; // I2: new requirements, old pass is void.
+                iss.verified_head = None; // I2: new requirements, old pass is void.
 
                 match prev {
                     // Queue rather than cancel: the in-flight solve finishes, then Tick

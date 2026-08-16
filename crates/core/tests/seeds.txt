@@ -3,3 +3,5 @@
 12345   # first fuzzer run: PrOpened arriving after a requirements edit asserted on the
         # live verify_passed flag instead of the durable verified_once
 9       # stale OpFailed re-drove a settled issue, panicking in drive()
+52      # a stale PrOpened, redelivered after a re-solve, moved an issue to PrOpen while
+        # the branch held a new unverified commit

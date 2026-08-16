@@ -63,3 +63,34 @@ fn an_older_snapshot_defaults_the_base_branch() {
     let w: World = serde_json::from_str(PHASE_0_SNAPSHOT).expect("must deserialise");
     assert_eq!(w.base_branch, "main");
 }
+
+/// REGRESSION: verification used to be a bool, so a SECOND solve produced a new commit
+/// while the flag was still true from the first — and the pull request was updated with
+/// code that had never been verified. Found in production by `lazyman chat`; every
+/// invariant held at the time, because they all asked the boolean rather than which
+/// commit passed.
+#[test]
+fn a_second_solve_must_be_verified_again() {
+    use lazyman_core::{Effect, Event, Verdict};
+
+    let mut w = World::default();
+    w.step(Event::IssueSeen { id: 1, title: "t".into() });
+    w.step(Event::TriageDone { issue: 1, verdict: Verdict::Easy, message: "ok".into() });
+    w.step(Event::SolveDone { issue: 1, head: Some("aaa".into()) });
+    w.step(Event::VerifyDone { issue: 1, passed: true, output: String::new() });
+    w.step(Event::PrOpened { issue: 1, pr: 7 });
+    assert_eq!(w.issues[&1].state, lazyman_core::State::PrOpen);
+
+    // A developer pushes back; lazyman solves again and produces a different commit.
+    w.step(Event::ChatRequested(1));
+    let effects = w.step(Event::SolveDone { issue: 1, head: Some("bbb".into()) });
+
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::Verify(1))),
+        "a new commit must be verified again, got {effects:?}"
+    );
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::OpenPr { .. })),
+        "the PR must not be updated before the new commit passes: {effects:?}"
+    );
+}

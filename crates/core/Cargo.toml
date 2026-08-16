@@ -23,3 +23,9 @@ sim = []
 [[test]]
 name = "sim"
 required-features = ["sim"]
+
+# Finds the first seed that violates an invariant, so a fuzzer failure names a
+# reproducer instead of sending you reasoning in the dark.
+[[example]]
+name = "find_seed"
+required-features = ["sim"]
