@@ -150,10 +150,12 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
             ctx.say(format!("#{id} solve starting")).await;
             ctx.activity.lock().unwrap().insert(id, Vec::new());
             match solve(&ctx, id, expect_head.as_deref()).await {
-                Ok(head) => {
+                Ok((head, cost)) => {
                     match &head {
-                        Some(sha) => ctx.say(format!("#{id} solved -> {}", &sha[..8.min(sha.len())])).await,
-                        None => ctx.say(format!("#{id} solve produced no change")).await,
+                        Some(sha) => {
+                            ctx.say(format!("#{id} solved -> {}  (${cost:.2})", &sha[..8.min(sha.len())])).await
+                        }
+                        None => ctx.say(format!("#{id} solve produced no change  (${cost:.2})")).await,
                     }
                     let _ = ctx.tx.send(Event::SolveDone { issue: id, head });
                 }
@@ -197,7 +199,7 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
 
 /// Branch, let the model make the change, commit, push. Returns the new commit, or
 /// `None` if the model changed nothing — an empty diff is a failed solve, not an empty PR.
-async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<Option<String>> {
+async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<(Option<String>, f64)> {
     let _hold = ctx.workspace.lock().await;
     ctx.git.refresh().await?;
 
@@ -231,14 +233,14 @@ async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<Option<S
     }
 
     if !ctx.git.is_dirty().await? {
-        return Ok(None);
+        return Ok((None, session.cost_usd));
     }
     let sha = ctx.git.commit_all(&format!("#{id}: {}", issue.title)).await?;
     ctx.git.push(&branch, expect_head).await?;
 
     // The PR is opened later, by a separate effect, so the body has to outlive this step.
     ctx.store.put(&format!("pr:{id}"), session.text.trim())?;
-    Ok(Some(sha))
+    Ok((Some(sha), session.cost_usd))
 }
 
 /// Run the spec's `## Verify` commands against what was actually pushed.

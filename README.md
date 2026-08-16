@@ -4,11 +4,12 @@ A daemon that watches a repo's issues, decides which ones actually need a develo
 does the ones that don't, and refuses to let the ones that do start until someone has
 thought them through.
 
-**Status: phase 1 shipped.** Triage is real — Claude reads the repo, classifies each
-issue EASY / UNCLEAR / HARD, writes a spec, and posts the questions that would unblock
-an unclear one. Solve, verify and PR land in phase 2.
+**Status: phase 2 shipped.** The EASY path runs unattended, end to end: Claude reads
+the repo, classifies the issue, writes a spec, makes the change, runs the spec's own
+checks, and opens a pull request — but only if those checks pass. Unclear issues get
+questions instead; hard ones get parked for a plan.
 
-Verified live against Gitea 1.24.7, in the container, at roughly $0.65 an issue.
+Verified live against Gitea 1.24.7, in the container, at roughly $1 an issue.
 
 Design: [`docs/plans/00-architecture.md`](docs/plans/00-architecture.md) ·
 [`docs/plans/01-testing-and-invariants.md`](docs/plans/01-testing-and-invariants.md) ·
@@ -56,6 +57,26 @@ nothing else, so a hook in the operator's own `~/.claude` cannot change a verdic
 Verdicts are **not** deterministic — the same issue can come back UNCLEAR on one run and
 HARD on the next. Both route to a human, so that costs nothing; the flip that would
 matter is EASY vs not-EASY, and `calibrate` is how you measure it before trusting it.
+
+## The EASY path
+
+```
+issue #5 "Add a --version flag to the CLI"
+  → triage: EASY, spec written to .lazyman/5.md
+  → branch lazyman/5, model makes the change
+  → run the spec's ## Verify block
+       ✗ fail → comment the output, open nothing
+       ✓ pass → PR, with the spec in the diff beside the code
+```
+
+lazyman never merges, and it never force-pushes over a commit it did not write —
+`--force-with-lease` against the last commit it made, so a developer who pushes to the
+branch cannot have their work discarded by a race.
+
+**The runtime image must be able to build and test the target repo.** `verify` runs the
+spec's own commands, so a missing toolchain reads as a failing check and nothing ever
+opens. `docker/Dockerfile` carries Rust because lazyman watches a Rust repo; point it at
+a Node or Python repo and that stage changes.
 
 ## Calibration
 

@@ -514,6 +514,42 @@ pass opens a PR, fail comments the output and opens nothing.
 *Ships when:* an EASY issue in Gitea becomes a mergeable PR unattended, and a
 deliberately-broken one produces no PR.
 
+**Status: shipped, verified live.** Issue #5 ("add a `--version` flag") went
+triage → EASY → solve → verify → **PR #8**, unattended, in one run. The diff was ten
+lines in the right place, in the surrounding style, and it moved an existing binding up
+rather than duplicating it. The PR body recorded the two decisions the spec left open,
+named what it deliberately left alone, and volunteered that it had not run the manual
+Docker steps.
+
+Both halves of the ship criterion held: the run *before* the parser fix failed
+verification and correctly opened **no PR at all**, commenting the failing output
+instead.
+
+**I5 is real now.** `push` uses `--force-with-lease` — git's own primitive for "only if
+the remote is still where I think it is" — so there is no check-then-push race to lose.
+A branch that exists with no recorded head is adopted only when its tip commit is
+lazyman's own; anything else is a developer's work and the push is refused. That adopt
+path was exercised for real: a branch left behind by an earlier crashed run was picked
+up correctly on the next attempt.
+
+**Deployment constraint, learned the hard way: the runtime image must be able to build
+and test the target repo.** `verify` runs the spec's own commands, so a missing toolchain
+reads as a failing check — no PR ever opens and every EASY issue quarantines after three
+tries. That is a property of the deployment, not a bug in lazyman, and it means the image
+is built per target: ours carries Rust because it watches a Rust repo.
+
+**Two parser bugs, both found only by running it**, both now regression-tested:
+
+1. A ```` ```sh ```` block is a *script*, not a list of commands. Running the lines
+   separately severed a `\` continuation from its second half and the check died with
+   `env: '\': No such file or directory` — a verification failure with nothing to do with
+   the change. The block is now joined and run once under `set -ex`.
+2. Markdown checkbox items wrap. Keeping only the first line truncated criteria
+   mid-sentence, so the reviewer got half-written statements nobody could tick.
+
+Both are the same shape of mistake: treating a human-readable format as line-oriented
+data. Worth remembering when the phase 4 dashboard starts writing this file too.
+
 ### Phase 3 — the gate
 HARD path. Developer submits a plan, Claude grades it against the code, revises until it
 passes. The gate has teeth via a required CI check, not politeness.
