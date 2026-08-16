@@ -299,11 +299,21 @@ async fn grade(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String, f64)> {
         return Err(format!("model session ended in error after {} turns", session.turns).into());
     }
 
-    // A verdict line, not a spec file: grading produces a judgement, not an artifact,
-    // so there is nothing to keep and nothing for the two to disagree about.
-    let text = session.text.trim();
+    let (passed, message) = parse_verdict(&session.text)?;
+    Ok((passed, message, session.cost_usd))
+}
+
+/// Split `VERDICT: PASS|REVISE` off the front of the grader's reply.
+///
+/// A verdict line, not a spec file: grading produces a judgement, not an artifact, so
+/// there is nothing to keep and nothing for the two to disagree about.
+fn parse_verdict(text: &str) -> R<(bool, String)> {
+    let text = text.trim();
     let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-    let passed = match first.trim().to_ascii_uppercase().as_str() {
+    // Strip markdown from both ends: models bold and head their verdicts, and a
+    // `**VERDICT: PASS**` that fails to parse would fail the grading, then quarantine
+    // the issue after three tries — a spurious block on a plan that was approved.
+    let passed = match first.trim().trim_matches(['*', '#', ' ']).to_ascii_uppercase().as_str() {
         "VERDICT: PASS" => true,
         "VERDICT: REVISE" => false,
         other => return Err(format!("grader did not open with a verdict line, got {other:?}").into()),
@@ -312,7 +322,37 @@ async fn grade(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String, f64)> {
     if message.is_empty() {
         return Err("grader produced a verdict but no message for the developer".into());
     }
-    Ok((passed, message.to_string(), session.cost_usd))
+    Ok((passed, message.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_verdict;
+
+    #[test]
+    fn reads_both_verdicts() {
+        // PASS is the branch that opens the gate, and until a grader actually emits one
+        // it is untested in production — so it is pinned here rather than hoped for.
+        let (ok, msg) = parse_verdict("VERDICT: PASS\n\nLooks right. Watch the migration.").unwrap();
+        assert!(ok);
+        assert_eq!(msg, "Looks right. Watch the migration.");
+
+        let (ok, msg) = parse_verdict("verdict: revise\n\nStep 3 misses four callers.").unwrap();
+        assert!(!ok);
+        assert!(msg.starts_with("Step 3"));
+
+        // Models bold and head their verdicts; neither may block a plan.
+        assert!(parse_verdict("**VERDICT: PASS**\n\nfine").unwrap().0);
+        assert!(parse_verdict("## VERDICT: PASS\n\nfine").unwrap().0);
+        assert!(!parse_verdict("**VERDICT: REVISE**\n\nno").unwrap().0);
+    }
+
+    #[test]
+    fn rejects_a_reply_with_no_verdict_or_no_message() {
+        assert!(parse_verdict("I think this plan is fine really").is_err());
+        assert!(parse_verdict("VERDICT: PASS").is_err(), "a verdict with no message is not usable");
+        assert!(parse_verdict("VERDICT: MAYBE\n\nhmm").is_err());
+    }
 }
 
 /// Run the spec's `## Verify` commands against what was actually pushed.
