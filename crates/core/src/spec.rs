@@ -110,6 +110,15 @@ impl Spec {
                     {
                         let done = mark.trim().eq_ignore_ascii_case("x");
                         s.criteria.push((done, text.trim().to_string()));
+                    } else if !t.is_empty()
+                        && let Some((_, prev)) = s.criteria.last_mut()
+                    {
+                        // A wrapped item. Markdown checkboxes routinely run over one
+                        // line, and keeping only the first truncates the criterion
+                        // mid-sentence — which then reaches the reviewer in the PR body
+                        // as a half-written sentence nobody can tick.
+                        prev.push(' ');
+                        prev.push_str(t);
                     }
                 }
                 Sec::Manual => {
@@ -211,6 +220,18 @@ mod tests {
         assert_eq!(s.verify, ["make test"]);
         assert_eq!(s.manual, ["click it"]);
         assert!(!s.complete());
+    }
+
+    #[test]
+    fn criteria_wrapped_over_several_lines_stay_whole() {
+        // REGRESSION: only the first line was kept, so the PR body showed criteria
+        // truncated mid-sentence ("...prints a line containing the version and").
+        let s = Spec::parse(
+            "## Done when\n- [ ] prints the version and\n      exits 0.\n- [x] second one\n",
+        );
+        assert_eq!(s.criteria.len(), 2, "a wrapped line must not become its own item");
+        assert_eq!(s.criteria[0], (false, "prints the version and exits 0.".to_string()));
+        assert_eq!(s.criteria[1], (true, "second one".to_string()));
     }
 
     #[test]
