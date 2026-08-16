@@ -97,6 +97,7 @@ async fn main() -> R<()> {
     // truth, and a snapshot written before this field existed defaults to "main".
     world.base_branch = branch.clone();
 
+    let store_seen = store.get(daemon::SEEN_KEY)?;
     let (tx, rx) = mpsc::unbounded_channel();
     let ctx = Arc::new(Ctx {
         world: Mutex::new(world),
@@ -107,7 +108,10 @@ async fn main() -> R<()> {
         tx: tx.clone(),
         dashboard_token: env::var("LAZYMAN_DASHBOARD_TOKEN").ok().filter(|t| !t.is_empty()),
         log: Mutex::new(Vec::new()),
-        seen_replies: Mutex::new(Default::default()),
+        // Restored, not reset: see `Ctx::seen_replies`.
+        seen_replies: Mutex::new(
+            store_seen.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+        ),
         workspace: Mutex::new(()),
         activity: std::sync::Mutex::new(Default::default()),
     });

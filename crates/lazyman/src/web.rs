@@ -200,7 +200,7 @@ async fn write_spec(
             .into_response();
     }
 
-    let mut next = Spec::parse(&edit.md);
+    let next = Spec::parse(&edit.md);
     if next.criteria.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -209,20 +209,20 @@ async fn write_spec(
             .into_response();
     }
     // The version is ours to set, not the editor's — otherwise a stale or hand-typed
-    // number defeats the conflict check above.
-    next.issue = issue;
-    next.version = live.version + 1;
-    let rendered = next.render();
+    // number defeats the conflict check above. Substituted in place rather than
+    // re-rendered, so nothing the editor wrote is lost. See `spec::set_version`.
+    let version = live.version + 1;
+    let rendered = lazyman_core::spec::set_version(&edit.md, version);
 
     if let Err(e) = ctx.store.put(&key, &rendered) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
-    let _ = ctx.store.audit(now_ms(), issue, &who, &format!("spec v{} -> v{}", live.version, next.version));
+    let _ = ctx.store.audit(now_ms(), issue, &who, &format!("spec v{} -> v{}", live.version, version));
 
     // The core decides what an edit means: queue behind an in-flight solve, rewind and
     // re-plan an open PR, or simply record it. None of that is decided here.
-    let _ = ctx.tx.send(Event::SpecEdited { issue, version: next.version });
-    ctx.say(format!("#{issue} spec edited to v{} by {who}", next.version)).await;
+    let _ = ctx.tx.send(Event::SpecEdited { issue, version });
+    ctx.say(format!("#{issue} spec edited to v{version} by {who}")).await;
 
-    (StatusCode::OK, Json(serde_json::json!({ "version": next.version, "md": rendered }))).into_response()
+    (StatusCode::OK, Json(serde_json::json!({ "version": version, "md": rendered }))).into_response()
 }

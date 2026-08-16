@@ -15,6 +15,9 @@ use crate::git::Git;
 use crate::model::Model;
 use crate::store::Store;
 
+/// kv key for the persisted reply counts.
+pub const SEEN_KEY: &str = "seen_replies";
+
 const TRIAGE_PROMPT: &str = include_str!("../prompts/triage.md");
 const SOLVE_PROMPT: &str = include_str!("../prompts/solve.md");
 const GRADE_PROMPT: &str = include_str!("../prompts/grade.md");
@@ -33,11 +36,15 @@ pub struct Ctx {
     /// see `web::may_write`, where the unconfigured default is deliberately the safe one.
     pub dashboard_token: Option<String>,
     pub log: Mutex<Vec<String>>,
-    /// Non-lazyman comment count per issue, last time we looked.
+    /// Non-lazyman comment count per issue, last time we looked. **Persisted.**
     ///
-    /// Without it `check_client_replies` re-fires on every single poll for as long as
-    /// any human comment exists, spinning an issue through triage forever. Shell-side
-    /// dedup, same category as the idempotency marker scan in `Forge::comment`.
+    /// Without it `check_replies` re-fires on every single poll for as long as any human
+    /// comment exists, spinning an issue through triage forever. Shell-side dedup, same
+    /// category as the idempotency marker scan in `Forge::comment`.
+    ///
+    /// It has to survive a restart too: in memory alone, every parked issue re-fires
+    /// once on boot — a paid Claude session each, and a re-grade of a plan whose
+    /// feedback already said "reply with an updated plan".
     pub seen_replies: Mutex<BTreeMap<u64, usize>>,
     /// Held for the whole of any repo-using operation (triage, and later solve/verify).
     ///
@@ -538,7 +545,11 @@ async fn check_replies(ctx: &Arc<Ctx>) {
                 let mut seen = ctx.seen_replies.lock().await;
                 if theirs > *seen.get(&id).unwrap_or(&0) {
                     seen.insert(id, theirs);
+                    let snapshot = serde_json::to_string(&*seen).unwrap_or_default();
                     drop(seen);
+                    if let Err(e) = ctx.store.put(SEEN_KEY, &snapshot) {
+                        ctx.say(format!("could not persist reply counts: {e}")).await;
+                    }
                     let _ = ctx.tx.send(match state {
                         State::AwaitingPlan => {
                             ctx.say(format!("#{id} plan submitted")).await;

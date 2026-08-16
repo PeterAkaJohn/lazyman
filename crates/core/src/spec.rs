@@ -176,6 +176,35 @@ impl Spec {
     }
 }
 
+/// Bump `SPEC-VERSION` in place, leaving every other byte alone.
+///
+/// Deliberately NOT `parse` then `render`. Rendering only knows four sections, so a
+/// round trip silently deletes anything else — and phase 4 exists precisely so that
+/// humans edit this file, where "I added a Notes section and it vanished on save" is
+/// data loss, not a formatting quirk. A one-line substitution cannot lose anything.
+pub fn set_version(md: &str, v: u32) -> String {
+    let mut done = false;
+    let mut out: Vec<String> = Vec::with_capacity(md.lines().count() + 2);
+    for line in md.lines() {
+        if !done && line.trim_start().starts_with("SPEC-VERSION:") {
+            out.push(format!("SPEC-VERSION: {v}"));
+            done = true;
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    if !done {
+        // No version line at all: put one directly after the title, where the other
+        // headers live, rather than at the top where it would precede the heading.
+        let at = out.iter().position(|l| l.trim_start().starts_with("# ")).map_or(0, |i| i + 1);
+        out.insert(at, format!("SPEC-VERSION: {v}"));
+        out.insert(at, String::new());
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +249,27 @@ mod tests {
         assert_eq!(s.verify, ["make test"]);
         assert_eq!(s.manual, ["click it"]);
         assert!(!s.complete());
+    }
+
+    #[test]
+    fn bumping_the_version_keeps_everything_else() {
+        // The section this parser does not know about is the whole point: parse+render
+        // would delete it, and a human who added it would never be told.
+        let md = "# 9: Thing\n\nVERDICT: HARD\nSPEC-VERSION: 3\n\n\
+                  ## Problem\np\n\n## Notes from the client\nkeep me!\n\n\
+                  ## Done when\n- [ ] a\n";
+        let out = super::set_version(md, 4);
+        assert!(out.contains("SPEC-VERSION: 4"));
+        assert!(!out.contains("SPEC-VERSION: 3"));
+        assert!(out.contains("## Notes from the client\nkeep me!"), "unknown section dropped:\n{out}");
+        assert!(out.contains("VERDICT: HARD"));
+    }
+
+    #[test]
+    fn a_spec_with_no_version_line_gains_one() {
+        let out = super::set_version("# 9: Thing\n\n## Done when\n- [ ] a\n", 1);
+        assert_eq!(Spec::parse(&out).version, 1);
+        assert!(out.starts_with("# 9: Thing"), "version must not precede the title:\n{out}");
     }
 
     #[test]
