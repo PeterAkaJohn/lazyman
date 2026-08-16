@@ -1,0 +1,245 @@
+# Using lazyman
+
+How to connect it to a repository and run it. For *what it is* and why, see
+[`../README.md`](../README.md); for how it is built, see [`plans/`](plans/).
+
+---
+
+## What you are setting up
+
+One daemon watches one repository's issues. It triages each one, does the easy ones and
+opens a pull request, asks questions about the unclear ones, and refuses to let the hard
+ones start until someone has written a plan that holds up. A CI check blocks merges that
+skip any of that.
+
+Three things need to exist:
+
+| | What | Where it runs |
+|---|---|---|
+| **The daemon** | Watches issues, does the work | A box you control — a VM, a container host, a spare machine |
+| **The CI check** | Blocks merges on unmet requirements | Your CI, alongside your existing checks |
+| **The CLI** | `chat`, `calibrate` | Your laptop |
+
+The daemon needs **outbound** network only. It polls; nothing needs to reach it except
+you, for the dashboard.
+
+---
+
+## 1. Try it locally first
+
+Do not point this at a real repository until you have watched it work. One command brings
+up a throwaway Gitea, a seeded copy of your working tree, some issues, and the daemon:
+
+```sh
+./docker/dev.sh
+```
+
+- dashboard — <http://localhost:8080> (edit token `devtoken`)
+- Gitea — <http://localhost:3000> (`lazy` / `lazypass123`)
+- logs — `docker compose -f docker/compose.yml logs -f lazyman`
+
+`SEED_REPO=/path/to/other/repo ./docker/dev.sh` points it at a different repository.
+`./docker/dev.sh reset` wipes everything.
+
+Open an issue in Gitea and watch the queue. Nothing here touches GitHub.
+
+---
+
+## 2. Make a GitHub token
+
+A **fine-grained personal access token**, scoped to the single repository you want
+watched. Settings → Developer settings → Personal access tokens → Fine-grained tokens.
+
+Repository permissions:
+
+| Permission | Level | Why |
+|---|---|---|
+| Issues | Read and write | Read the backlog, post questions and verdicts |
+| Contents | Read and write | Clone the repo, push branches |
+| Pull requests | Read and write | Open and update PRs |
+| Metadata | Read | Required by GitHub alongside the above |
+
+Nothing else. In particular **not** Administration and **not** Workflows.
+
+> A bot account is better than your own token: every comment and commit is attributed to
+> whoever owns it, and "why did Priyanka close my issue at 3am" is a conversation worth
+> avoiding. If you use a bot account, it needs write access to the repository.
+
+lazyman never merges. There is no code path that merges, so no token permission can let
+it.
+
+---
+
+## 3. Build the daemon image
+
+The runtime image **must be able to build and test the repository it watches**, because
+`verify` runs that repository's own commands. A missing toolchain reads as a failing
+check, no PR ever opens, and every easy issue quarantines after three tries.
+
+`docker/Dockerfile` ships Rust because lazyman watches a Rust repository. Watching a Node
+or Python repository means editing that stage — add the toolchain your repo's tests need,
+and the components they invoke (this bit me: the base image had the `cargo-clippy` binary
+but had not registered it as a rustup component, and every lint check failed for a reason
+unrelated to the change).
+
+```sh
+docker build -f docker/Dockerfile -t lazyman .
+```
+
+## 4. Give it Claude credentials
+
+The daemon shells out to the Claude Code CLI, which is installed in the image but needs
+to be logged in. Run `claude` once on your own machine, then copy **only** the
+credentials:
+
+```sh
+mkdir -p /srv/lazyman/claude
+cp ~/.claude/.credentials.json /srv/lazyman/claude/
+chmod 600 /srv/lazyman/claude/.credentials.json
+```
+
+Only that file. Not `settings.json`, not hooks, not plugins — `LAZYMAN_CLAUDE_CONFIG_DIR`
+points the CLI at this directory precisely so that a triage verdict cannot depend on what
+the operator happens to have configured on their machine. This is not hypothetical: the
+machine lazyman was developed on had a `SessionStart` hook that rewrites how the model
+approaches problems.
+
+## 5. Run it
+
+```sh
+docker run -d --name lazyman \
+  -p 8080:8080 \
+  -v /srv/lazyman/data:/data \
+  -v /srv/lazyman/claude:/claude \
+  -e LAZYMAN_FORGE=github \
+  -e LAZYMAN_REPO=acme/api \
+  -e LAZYMAN_TOKEN=github_pat_... \
+  -e LAZYMAN_CLONE_URL=https://x-access-token:github_pat_...@github.com/acme/api.git \
+  -e LAZYMAN_BASE_BRANCH=main \
+  -e LAZYMAN_CLAUDE_CONFIG_DIR=/claude \
+  -e HOME=/data \
+  -e LAZYMAN_DASHBOARD_TOKEN=$(openssl rand -hex 16) \
+  lazyman
+```
+
+### Every setting
+
+| Variable | Default | |
+|---|---|---|
+| `LAZYMAN_FORGE` | `gitea` | `github` or `gitea` |
+| `LAZYMAN_BASE_URL` | per forge | `https://api.github.com`, or `https://git.acme.com/api/v1` |
+| `LAZYMAN_REPO` | — | `owner/name`. Required |
+| `LAZYMAN_TOKEN` | — | The token from step 2. Required |
+| `LAZYMAN_CLONE_URL` | — | Git URL **with credentials**. Required |
+| `LAZYMAN_BASE_BRANCH` | `main` | What PRs are opened against |
+| `LAZYMAN_POLL_SECS` | `60` | |
+| `LAZYMAN_WORKDIR` | `/data/clone` | Where the repo is cloned |
+| `LAZYMAN_DB` | `lazyman.db` | Put it on the volume: `/data/lazyman.db` |
+| `LAZYMAN_BIND` | `0.0.0.0:8080` | |
+| `LAZYMAN_DASHBOARD_TOKEN` | unset | **Unset means requirements cannot be edited.** Set it to turn editing on |
+| `LAZYMAN_CLAUDE_CONFIG_DIR` | unset | Step 4. Strongly recommended |
+| `LAZYMAN_FIXTURES` | unset | Record model transcripts here, for replay tests |
+
+The daemon is safe to restart at any time. Everything it does is idempotent: it will not
+comment twice, and it will not open a second pull request, even if it is killed halfway
+through doing either.
+
+---
+
+## 6. Turn on the gate
+
+A checklist nobody is forced to complete is decoration. `.github/workflows/lazyman.yml`
+runs `lazyman check` on every pull request and fails when:
+
+- the spec is missing from the branch,
+- an acceptance criterion is not ticked,
+- or the issue was judged HARD and its plan has not been approved.
+
+Copy that workflow into the watched repository, then **mark the `gate` check as required**
+in Settings → Branches → branch protection. Without that last step it is decoration
+again.
+
+It needs `LAZYMAN_REPO` and a token, and nothing else — no access to the daemon, its
+database, or its network.
+
+---
+
+## Day to day
+
+```sh
+lazyman chat 43 "use the existing helper in db.rs, don't add a new one"
+```
+
+Push back on a change from your terminal. lazyman does the work again with your objection
+in hand, re-runs the checks, and updates the PR. Your feedback is kept and applied to
+every future attempt on that issue, so you never have to make the same point twice — and
+it outranks the spec.
+
+`chat` on a quarantined issue releases it. That is the only way out, and it is
+deliberately manual: the failure counter exists to stop one poisoned issue crash-looping
+the daemon, so nothing automatic may undo it.
+
+```sh
+export LAZYMAN_URL=http://lazyman.internal:8080
+export LAZYMAN_DASHBOARD_TOKEN=...    # same one the dashboard uses
+export LAZYMAN_WHO="your name"        # for the audit trail; defaults to $USER
+```
+
+### Editing requirements
+
+The dashboard shows the queue, what the model is doing right now, and a log. Clicking an
+issue opens its spec for editing. What happens on save depends on where the issue is:
+
+| The issue is | Saving |
+|---|---|
+| Being solved | Queues the change; it applies when the run finishes |
+| A PR is open | Rewinds the branch and re-plans. A developer's own commits are **never** discarded — the push is refused instead |
+| A plan was approved | Invalidates the approval and asks for a new plan. CI closes again |
+
+Conflicts are detected: if the spec moved while you were typing, you get the current text
+back to merge rather than silently overwriting someone. Every change is recorded with who
+made it.
+
+---
+
+## Before you trust it
+
+```sh
+lazyman calibrate 30
+```
+
+Triages the last 30 **closed** issues, read-only, posting nothing, and puts each verdict
+next to what actually happened — days open, how much discussion it took.
+
+Nothing here decides whether a verdict was right; you do. Look for `EASY` on issues that
+took many days or many comments. Those are the misses that matter, and if triage cannot
+spot them, letting it open pull requests only industrialises the error.
+
+**Run it twice on the same set.** Verdicts are not deterministic. `UNCLEAR` and `HARD`
+both route to a human so a flip between them costs nothing, but `EASY` vs not-`EASY`
+decides whether a machine writes code unattended. A classifier that is right on average
+but unstable per-run is not safe to automate on.
+
+Budget roughly $0.50–1.00 an issue: triage is a full Claude Code session exploring the
+repository, not a cheap classification.
+
+---
+
+## When something looks wrong
+
+**Every easy issue quarantines.** Almost always the runtime image cannot build or test the
+repository. Check the failing comment on the issue — it leads with the line the check died
+on.
+
+**Nothing is being picked up.** The daemon polls open issues newer than its cursor. An
+issue opened *before* lazyman started is behind the cursor and will not be seen; the
+cursor is visible on the dashboard.
+
+**Comments appear twice.** Two daemons are watching the same repository. One repo, one
+daemon — their idempotency markers do not agree with each other.
+
+**"Editing is disabled".** `LAZYMAN_DASHBOARD_TOKEN` is not set. That is the safe default:
+an unconfigured deployment does not let anyone rewrite the requirements.
+
+**An issue is stuck in `Quarantined`.** It failed three times. Read the comment, fix the
+cause, then `lazyman chat <issue> "..."` to release it.

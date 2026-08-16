@@ -11,8 +11,12 @@ questions instead; hard ones get parked for a plan.
 
 Verified live against Gitea 1.24.7, in the container, at roughly $1 an issue.
 
+**[How to use it →](docs/USING.md)** — connecting it to a GitHub repository, tokens,
+running the daemon, the CI gate, and what to do when something looks wrong.
+
 Design: [`docs/plans/00-architecture.md`](docs/plans/00-architecture.md) ·
-[`docs/plans/01-testing-and-invariants.md`](docs/plans/01-testing-and-invariants.md) ·
+[testing](docs/plans/01-testing-and-invariants.md) ·
+[what's next](docs/plans/02-next.md) ·
 rules: [`CLAUDE.md`](CLAUDE.md)
 
 ## Shape
