@@ -103,8 +103,19 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
         Effect::Persist => {
             let snap = ctx.world.lock().await.clone();
             // The one blocking call in the program.
-            if let Err(err) = tokio::task::spawn_blocking(move || ctx.store.save(&snap)).await {
-                eprintln!("persist task failed: {err}");
+            //
+            // `spawn_blocking(..).await` is Result<R<()>, JoinError> — TWO layers. Only
+            // checking the outer one discards the actual save result, so a failing write
+            // stops persistence silently and recovery quietly restores stale state. That
+            // is the worst possible failure for a daemon whose whole crash-safety story
+            // rests on this snapshot, so it is loud.
+            let c = ctx.clone();
+            match tokio::task::spawn_blocking(move || c.store.save(&snap)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    ctx.say(format!("PERSIST FAILED: {err} — crash recovery is now stale")).await
+                }
+                Err(err) => ctx.say(format!("PERSIST TASK PANICKED: {err}")).await,
             }
         }
 
