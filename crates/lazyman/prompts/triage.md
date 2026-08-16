@@ -78,8 +78,13 @@ know, say plainly that you do not know and what is missing.
 For UNCLEAR, `## Done when` holds the criteria that *would* apply once the questions are
 answered, and `## Problem` states what is missing.
 
-Check what test and lint commands this repo actually uses before writing `## Verify`.
-A command that does not exist here is worse than no command.
+`## Verify` is a **shell script**, run as one block under `set -ex` from the repo root.
+Comments, `\` continuations, `if` and loops are all fine. It must exit non-zero when the
+change is wrong and zero when it is right — that is the only thing standing between a
+broken change and a reviewer, so a check that passes either way is worse than useless.
+
+Check what test and lint commands this repo actually uses before writing it. A command
+that does not exist here is worse than no command.
 
 **2. Your final message is posted verbatim as a comment on the issue.** Write it for the
 person who filed it. No preamble, no restating these instructions, no "I have analysed".

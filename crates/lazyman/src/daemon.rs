@@ -268,16 +268,17 @@ async fn verify(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String)> {
         });
     }
 
-    let mut log = String::new();
-    for cmd in &spec.verify {
-        ctx.note(id, format!("verify: {cmd}"));
-        let (ok, out) = run_check(ctx.git.dir(), cmd).await;
-        log.push_str(&format!("$ {cmd}\n{out}\n"));
-        if !ok {
-            return Ok((false, tail(&log, 4000)));
-        }
-    }
-    Ok((true, tail(&log, 2000)))
+    // ONE script, not a command per line. The block is shell — comments, `\`
+    // continuations, `if`, loops — and splitting it severs continuations, which failed a
+    // check for a reason unrelated to the change.
+    //
+    // `set -e` so any failing line fails the run; `set -x` so the log shows a reviewer
+    // exactly which line stopped it.
+    let script = format!("set -ex\n{}", spec.verify.join("\n"));
+    ctx.note(id, format!("verify: {} line(s)", spec.verify.len()));
+
+    let (ok, out) = run_check(ctx.git.dir(), &script).await;
+    Ok((ok, tail(&out, if ok { 2000 } else { 4000 })))
 }
 
 /// Run one spec command in the clone.

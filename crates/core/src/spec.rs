@@ -18,7 +18,15 @@ pub struct Spec {
     pub problem: String,
     /// (done, text) — the acceptance criteria CI checks before a merge is allowed.
     pub criteria: Vec<(bool, String)>,
-    /// Shell commands. A PR is never opened unless every one of these exits zero.
+    /// The `## Verify` block, one raw line per entry.
+    ///
+    /// These are the lines of a shell *script*, not a list of independent commands. A
+    /// `sh` fence legitimately contains comments, `\` continuations, `if`, and loops;
+    /// running the lines separately severs a continuation from its second half and the
+    /// check fails for a reason that has nothing to do with the change. The runner joins
+    /// them back and executes the block once, under `set -e`.
+    ///
+    /// Kept untrimmed so heredocs and indentation survive the round trip.
     pub verify: Vec<String>,
     /// For what automation cannot check. Printed for the human reviewer.
     pub manual: Vec<String>,
@@ -51,7 +59,7 @@ impl Spec {
                 }
             } else if in_fence {
                 if !t.is_empty() {
-                    s.verify.push(t.to_string());
+                    s.verify.push(line.to_string());
                 }
                 continue;
             }
@@ -203,6 +211,18 @@ mod tests {
         assert_eq!(s.verify, ["make test"]);
         assert_eq!(s.manual, ["click it"]);
         assert!(!s.complete());
+    }
+
+    #[test]
+    fn verify_block_is_a_script_not_a_command_list() {
+        // REGRESSION: each line was treated as its own command, so this `\` continuation
+        // ran as `env -u FOO \` on its own and died with "env: '\': No such file".
+        let s = Spec::parse(
+            "## Verify\n```sh\ncargo build\n# a comment is legal here\nenv -u FOO \\\n  ./run --version\n```\n",
+        );
+        assert_eq!(s.verify.len(), 4, "comments and continuations must survive: {:?}", s.verify);
+        let script = s.verify.join("\n");
+        assert!(script.contains("\\\n  ./run --version"), "continuation was severed: {script:?}");
     }
 
     #[test]
