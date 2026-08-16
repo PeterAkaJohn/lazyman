@@ -1,0 +1,15 @@
+[package]
+name = "lazyman"
+version.workspace = true
+edition.workspace = true
+
+# The impure shell: performs Effects, holds no decisions. All the weight lives here
+# so that `cargo test -p lazyman-core` — the fuzzer's inner loop — never builds it.
+[dependencies]
+lazyman-core = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }

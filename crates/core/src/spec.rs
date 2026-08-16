@@ -1,0 +1,213 @@
+//! `.lazyman/{issue}.md` — the contract, committed to the target repo so it is
+//! reviewable in the PR diff alongside the code it describes.
+//!
+//! Line-prefix parsing, no YAML: the file has to read as prose to a human reviewer, and
+//! a spec nobody reads is the thing this whole project exists to prevent.
+
+use serde::{Deserialize, Serialize};
+
+use crate::world::Verdict;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spec {
+    pub issue: u64,
+    pub title: String,
+    pub verdict: Option<Verdict>,
+    pub estimate_days: Option<u32>,
+    pub version: u32,
+    pub problem: String,
+    /// (done, text) — the acceptance criteria CI checks before a merge is allowed.
+    pub criteria: Vec<(bool, String)>,
+    /// Shell commands. A PR is never opened unless every one of these exits zero.
+    pub verify: Vec<String>,
+    /// For what automation cannot check. Printed for the human reviewer.
+    pub manual: Vec<String>,
+}
+
+#[derive(PartialEq)]
+enum Sec {
+    None,
+    Problem,
+    Criteria,
+    Verify,
+    Manual,
+}
+
+impl Spec {
+    pub fn parse(src: &str) -> Spec {
+        let mut s = Spec::default();
+        let mut sec = Sec::None;
+        let mut problem: Vec<&str> = Vec::new();
+        let mut in_fence = false;
+
+        for line in src.lines() {
+            let t = line.trim();
+
+            // Fences are only meaningful inside Verify; elsewhere they are prose.
+            if t.starts_with("```") {
+                if sec == Sec::Verify {
+                    in_fence = !in_fence;
+                    continue;
+                }
+            } else if in_fence {
+                if !t.is_empty() {
+                    s.verify.push(t.to_string());
+                }
+                continue;
+            }
+
+            if let Some(h) = t.strip_prefix("## ") {
+                sec = match h.to_ascii_lowercase().as_str() {
+                    "problem" => Sec::Problem,
+                    "done when" => Sec::Criteria,
+                    "verify" => Sec::Verify,
+                    "manual verify" => Sec::Manual,
+                    _ => Sec::None,
+                };
+                continue;
+            }
+
+            if let Some(h) = t.strip_prefix("# ") {
+                let (num, title) = h.split_once(':').unwrap_or(("0", h));
+                s.issue = num.trim().parse().unwrap_or(0);
+                s.title = title.trim().to_string();
+                continue;
+            }
+
+            if let Some(v) = t.strip_prefix("VERDICT:") {
+                s.verdict = match v.trim().to_ascii_uppercase().as_str() {
+                    "EASY" => Some(Verdict::Easy),
+                    "UNCLEAR" => Some(Verdict::Unclear),
+                    "HARD" => Some(Verdict::Hard),
+                    _ => None,
+                };
+                continue;
+            }
+            if let Some(v) = t.strip_prefix("ESTIMATE:") {
+                s.estimate_days = v.trim().parse().ok();
+                continue;
+            }
+            if let Some(v) = t.strip_prefix("SPEC-VERSION:") {
+                s.version = v.trim().parse().unwrap_or(0);
+                continue;
+            }
+
+            match sec {
+                Sec::Problem => problem.push(line),
+                Sec::Criteria => {
+                    // Humans edit this file. Tolerate "-[x]", "- [ ]", "-   [X]".
+                    if let Some(rest) = t.strip_prefix('-')
+                        && let Some(rest) = rest.trim_start().strip_prefix('[')
+                        && let Some((mark, text)) = rest.split_once(']')
+                    {
+                        let done = mark.trim().eq_ignore_ascii_case("x");
+                        s.criteria.push((done, text.trim().to_string()));
+                    }
+                }
+                Sec::Manual => {
+                    // "1. step" / "2. step"
+                    if let Some((n, rest)) = t.split_once(". ")
+                        && n.parse::<u32>().is_ok()
+                    {
+                        s.manual.push(rest.trim().to_string());
+                    }
+                }
+                Sec::Verify | Sec::None => {}
+            }
+        }
+
+        s.problem = problem.join("\n").trim().to_string();
+        s
+    }
+
+    pub fn render(&self) -> String {
+        let mut o = String::new();
+        o.push_str(&format!("# {}: {}\n\n", self.issue, self.title));
+        if let Some(v) = self.verdict {
+            o.push_str(&format!("VERDICT: {}\n", match v {
+                Verdict::Easy => "EASY",
+                Verdict::Unclear => "UNCLEAR",
+                Verdict::Hard => "HARD",
+            }));
+        }
+        if let Some(e) = self.estimate_days {
+            o.push_str(&format!("ESTIMATE: {e}\n"));
+        }
+        o.push_str(&format!("SPEC-VERSION: {}\n\n", self.version));
+
+        o.push_str("## Problem\n");
+        o.push_str(self.problem.trim());
+        o.push_str("\n\n## Done when\n");
+        for (done, text) in &self.criteria {
+            o.push_str(&format!("- [{}] {}\n", if *done { "x" } else { " " }, text));
+        }
+        o.push_str("\n## Verify\n```sh\n");
+        for c in &self.verify {
+            o.push_str(c);
+            o.push('\n');
+        }
+        o.push_str("```\n\n## Manual verify\n");
+        for (i, m) in self.manual.iter().enumerate() {
+            o.push_str(&format!("{}. {}\n", i + 1, m));
+        }
+        o
+    }
+
+    /// CI gate: every criterion ticked. The teeth behind the checklist.
+    pub fn complete(&self) -> bool {
+        self.criteria.iter().all(|(done, _)| *done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Spec {
+        Spec {
+            issue: 43,
+            title: "Add CSV export to invoices".into(),
+            verdict: Some(Verdict::Easy),
+            estimate_days: Some(1),
+            version: 3,
+            problem: "They reconcile against SAP by hand.\nThey asked for a button.".into(),
+            criteria: vec![
+                (true, "Export includes every column".into()),
+                (false, "Column order matches SAP".into()),
+            ],
+            verify: vec!["cargo test invoice_export".into(), "cargo clippy -- -D warnings".into()],
+            manual: vec!["Open a list with >1 page".into(), "Export, check the row count".into()],
+        }
+    }
+
+    #[test]
+    fn round_trips() {
+        let s = sample();
+        assert_eq!(Spec::parse(&s.render()), s, "render -> parse must be lossless");
+    }
+
+    #[test]
+    fn parses_handwritten() {
+        // A human edits this file by hand; sloppy spacing must not lose data.
+        let s = Spec::parse(
+            "# 7:  Fix the thing\n\nVERDICT:   HARD\nSPEC-VERSION: 2\n\n\
+             ## Problem\nIt breaks.\n\n## Done when\n-  [X] one\n- [ ] two\n\n\
+             ## Verify\n```sh\nmake test\n```\n\n## Manual verify\n1. click it\n",
+        );
+        assert_eq!(s.issue, 7);
+        assert_eq!(s.title, "Fix the thing");
+        assert_eq!(s.verdict, Some(Verdict::Hard));
+        assert_eq!(s.version, 2);
+        assert_eq!(s.criteria.len(), 2);
+        assert!(s.criteria[0].0 && !s.criteria[1].0);
+        assert_eq!(s.verify, ["make test"]);
+        assert_eq!(s.manual, ["click it"]);
+        assert!(!s.complete());
+    }
+
+    #[test]
+    fn fences_outside_verify_are_prose() {
+        let s = Spec::parse("## Problem\nlike ```this```\n\n## Verify\n```sh\nmake\n```\n");
+        assert_eq!(s.verify, ["make"], "a fence in Problem must not leak into verify commands");
+    }
+}

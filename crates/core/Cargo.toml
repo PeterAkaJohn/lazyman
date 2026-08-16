@@ -1,0 +1,25 @@
+[package]
+name = "lazyman-core"
+version.workspace = true
+edition.workspace = true
+
+# DELIBERATELY ALMOST EMPTY. This crate is the deterministic core: no clock, no
+# randomness, no I/O, no async. `serde` is here only to derive Serialize on the
+# snapshot type the shell persists — it performs nothing itself.
+#
+# Anything you are tempted to add here almost certainly belongs in `lazyman`.
+# A dependency added to this crate is how deterministic simulation testing dies.
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[features]
+# Enables the `sometimes!` coverage registry. Test-only instrumentation:
+# `assert!` stays live in release builds, `sometimes!` does not.
+sim = []
+
+[[test]]
+name = "sim"
+required-features = ["sim"]

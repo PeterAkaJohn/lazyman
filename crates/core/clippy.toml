@@ -1,0 +1,16 @@
+# Mechanical enforcement of CLAUDE.md rule 1. The zero-dependency manifest already
+# makes network and database access impossible here; these cover the escapes that
+# std alone still offers.
+
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "core is deterministic — time arrives as Event::Tick(now_ms)" },
+  { path = "std::time::Instant::now", reason = "core is deterministic — time arrives as Event::Tick(now_ms)" },
+  { path = "std::env::var", reason = "core reads no ambient state; pass config in" },
+  { path = "std::env::vars", reason = "core reads no ambient state; pass config in" },
+  { path = "std::process::id", reason = "not reproducible across runs" },
+]
+
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "iteration order is randomised per process — use BTreeMap" },
+  { path = "std::collections::HashSet", reason = "iteration order is randomised per process — use BTreeSet" },
+]

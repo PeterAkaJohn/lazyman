@@ -1,0 +1,5 @@
+# Regression corpus. One seed per line; every seed that ever found a bug lives here
+# forever (CLAUDE.md rule 5). `#` starts a comment — say what the seed caught.
+12345   # first fuzzer run: PrOpened arriving after a requirements edit asserted on the
+        # live verify_passed flag instead of the durable verified_once
+9       # stale OpFailed re-drove a settled issue, panicking in drive()

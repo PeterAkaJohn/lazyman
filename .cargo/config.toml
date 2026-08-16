@@ -1,0 +1,4 @@
+[alias]
+# The fuzzer. Release because asserts stay live in release by design (CLAUDE.md rule 2),
+# so there is nothing to lose and 200k simulated steps to gain.
+sim = "test -p lazyman-core --features sim --release"

@@ -1,0 +1,63 @@
+//! Negative space: what must never be true.
+//!
+//! These run after every `step()` in the simulation **and in production** — they are not
+//! test helpers. `assert!` rather than `debug_assert!` is deliberate (CLAUDE.md rule 2):
+//! a violated invariant means the model of the problem is wrong, and continuing means
+//! corrupting a real repository. Crashing is the safe outcome; rule 2's quarantine
+//! counter is what stops that crash becoming a permanent loop.
+//!
+//! I3, I5 and I9 need the outside world and so are checked by the simulator against the
+//! fake forge (see `sim::harness`), not here.
+
+use crate::world::{MAX_FAILURES, State, World};
+
+impl World {
+    pub fn check_invariants(&self) {
+        for (id, iss) in &self.issues {
+            assert_eq!(*id, iss.id, "issue map key {id} disagrees with issue {}", iss.id);
+
+            // The live `verify_passed` flag is deliberately NOT asserted here: a
+            // requirements edit arriving while a PR is being opened clears it, and that
+            // is correct behaviour, not a violation. The durable form below is the real
+            // guard.
+            if iss.state == State::PrOpen {
+                assert!(iss.pr.is_some(), "issue {id} is PrOpen with no PR number");
+            }
+
+            // I2, durable form — a PR that exists was earned, whatever the issue is
+            // doing now. Re-planning legitimately walks an open PR back through Solving
+            // and Verifying, so enumerating permitted states here would be wrong: the
+            // real invariant is about how the PR came to exist, not where the issue is.
+            if iss.pr.is_some() {
+                assert!(iss.verified_once, "I2: issue {id} has a PR but never passed verification");
+                assert!(iss.head.is_some(), "I1: issue {id} has a PR but no commit");
+            }
+
+            // I11 — a repeatedly failing issue is parked, never retried forever.
+            if iss.failures >= MAX_FAILURES {
+                assert_eq!(
+                    iss.state,
+                    State::Quarantined,
+                    "I11: issue {id} failed {} times and was not quarantined",
+                    iss.failures
+                );
+            }
+            assert!(iss.failures <= MAX_FAILURES, "I11: failure counter ran away on issue {id}");
+
+            // A solve must have produced a commit before anything downstream can run.
+            if matches!(iss.state, State::Verifying | State::PrOpen) {
+                assert!(iss.head.is_some(), "issue {id} reached {:?} with no commit", iss.state);
+            }
+
+            // I7 — the cursor covers every issue we have ever admitted.
+            assert!(self.cursor >= *id, "I7: cursor {} is behind known issue {id}", self.cursor);
+        }
+
+        // I1 again, globally: no PR number is shared by two issues.
+        let mut prs: Vec<u64> = self.issues.values().filter_map(|i| i.pr).collect();
+        prs.sort_unstable();
+        let before = prs.len();
+        prs.dedup();
+        assert_eq!(before, prs.len(), "I1: the same PR is claimed by two issues");
+    }
+}

@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/lazyman"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# Declared once here, referenced with `workspace = true` in each crate.
+# Adding a seventh needs a reason written down — see CLAUDE.md rule 6.
+[workspace.dependencies]
+lazyman-core = { path = "crates/core" }
+
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "process", "signal", "sync", "time", "fs", "io-util"] }
+axum = "0.8"
+# 0.13 renamed `rustls-tls` -> `rustls`. `webpki-roots` bundles the CA set so the
+# container needs no system cert store.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "webpki-roots"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rusqlite = { version = "0.40", features = ["bundled"] }

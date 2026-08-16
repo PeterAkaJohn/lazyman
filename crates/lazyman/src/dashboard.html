@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lazyman</title>
+<style>
+  :root {
+    --bg:#fbfbfa; --panel:#fff; --ink:#1c1b19; --dim:#6d6a65; --line:#e5e2dd;
+    --blue:#3b6ea5; --amber:#9a6a00; --green:#2f6b3a; --red:#a33a2e; --grey:#6d6a65;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#16161a; --panel:#1e1e23; --ink:#e8e6e3; --dim:#918d87; --line:#2e2e35;
+      --blue:#7aa7d9; --amber:#d6a340; --green:#6fbf7f; --red:#e07a6c; --grey:#918d87;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin:0; padding:2rem 1.25rem; background:var(--bg); color:var(--ink);
+    font:15px/1.5 ui-sans-serif,-apple-system,Segoe UI,Roboto,sans-serif;
+  }
+  main { max-width:78rem; margin:0 auto; }
+  h1 { font-size:1.4rem; margin:0; letter-spacing:-.01em; }
+  h1 small { font-weight:400; color:var(--dim); font-size:.8rem; margin-left:.6rem; }
+  h2 { font-size:.75rem; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); margin:2rem 0 .6rem; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+  th { text-align:left; font-size:.7rem; text-transform:uppercase; letter-spacing:.06em;
+       color:var(--dim); font-weight:600; padding:.7rem .9rem; border-bottom:1px solid var(--line); }
+  td { padding:.65rem .9rem; border-bottom:1px solid var(--line); }
+  tr:last-child td { border-bottom:0; }
+  .num { color:var(--dim); }
+  .badge { display:inline-block; padding:.12rem .5rem; border-radius:99px; font-size:.72rem;
+           font-weight:600; border:1px solid currentColor; }
+  .New,.Triaging,.Solving,.Verifying,.Grading { color:var(--blue); }
+  .AwaitingClient,.AwaitingPlan { color:var(--amber); }
+  .PrOpen { color:var(--green); }
+  .VerifyFailed,.Quarantined { color:var(--red); }
+  pre { margin:0; padding:.9rem; font:12.5px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;
+        color:var(--dim); max-height:20rem; overflow:auto; white-space:pre-wrap; }
+  .empty { padding:2.5rem .9rem; text-align:center; color:var(--dim); }
+  .act { border-bottom:1px solid var(--line); padding:.7rem .9rem; }
+  .act:last-child { border-bottom:0; }
+  .act h3 { margin:0 0 .35rem; font-size:.78rem; font-weight:600; color:var(--dim);
+            text-transform:uppercase; letter-spacing:.05em; }
+  .act ol { margin:0; padding-left:1.1rem; font:12.5px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .act li { color:var(--dim); }
+  .act li:last-child { color:var(--ink); }
+</style>
+</head>
+<body>
+<main>
+  <h1>lazyman <small id="meta">connecting…</small></h1>
+
+  <h2>Queue</h2>
+  <div class="card scroll">
+    <table>
+      <thead><tr>
+        <th>Issue</th><th>Title</th><th>State</th><th>Verdict</th>
+        <th>PR</th><th>Spec</th><th>Fails</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="empty" id="empty">No issues yet. Open one in the forge.</div>
+  </div>
+
+  <h2>Model activity</h2>
+  <div class="card" id="acts"></div>
+
+  <h2>Daemon log</h2>
+  <div class="card"><pre id="log">…</pre></div>
+</main>
+
+<script>
+const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+
+async function refresh() {
+  let d;
+  try { d = await (await fetch('/api/state')).json(); }
+  catch { document.getElementById('meta').textContent = 'daemon unreachable'; return; }
+
+  const issues = Object.values(d.world.issues);
+  document.getElementById('meta').textContent =
+    `${d.forge.toLowerCase()} · ${issues.length} issue${issues.length === 1 ? '' : 's'} · cursor ${d.world.cursor}`;
+
+  document.getElementById('empty').style.display = issues.length ? 'none' : 'block';
+  document.getElementById('rows').innerHTML = issues.map(i => `
+    <tr>
+      <td class="num">#${i.id}</td>
+      <td>${esc(i.title)}</td>
+      <td><span class="badge ${i.state}">${i.state}</span></td>
+      <td class="num">${i.verdict ?? '—'}</td>
+      <td class="num">${i.pr ? '#' + i.pr : '—'}</td>
+      <td class="num">v${i.spec_version}</td>
+      <td class="num">${i.failures || '—'}</td>
+    </tr>`).join('');
+
+  const acts = Object.entries(d.activity || {}).filter(([, v]) => v.length);
+  document.getElementById('acts').innerHTML = acts.length
+    ? acts.map(([id, lines]) => `
+        <div class="act">
+          <h3>#${id}</h3>
+          <ol>${lines.slice(-8).map(l => `<li>${esc(l)}</li>`).join('')}</ol>
+        </div>`).join('')
+    : '<div class="empty">Nothing running.</div>';
+
+  const log = document.getElementById('log');
+  const stuck = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
+  log.textContent = d.log.length ? d.log.join('\n') : 'quiet';
+  if (stuck) log.scrollTop = log.scrollHeight;
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

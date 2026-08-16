@@ -1,0 +1,112 @@
+# lazyman
+
+A daemon that watches a repo's issues, decides which ones actually need a developer,
+does the ones that don't, and refuses to let the ones that do start until someone has
+thought them through.
+
+**Status: phase 1 shipped.** Triage is real — Claude reads the repo, classifies each
+issue EASY / UNCLEAR / HARD, writes a spec, and posts the questions that would unblock
+an unclear one. Solve, verify and PR land in phase 2.
+
+Verified live against Gitea 1.24.7, in the container, at roughly $0.65 an issue.
+
+Design: [`docs/plans/00-architecture.md`](docs/plans/00-architecture.md) ·
+[`docs/plans/01-testing-and-invariants.md`](docs/plans/01-testing-and-invariants.md) ·
+rules: [`CLAUDE.md`](CLAUDE.md)
+
+## Shape
+
+```
+crates/core      pure state machine — no clock, no rand, no I/O, no async
+crates/lazyman   the shell — forge, store, dashboard, poll loop
+```
+
+The split is enforced by the build, not by discipline: `lazyman-core` links no HTTP
+client and no database, and `crates/core/clippy.toml` turns `SystemTime::now()` or a
+`HashMap` into a compile error. Deterministic simulation testing is the primary test
+suite and it collapses the moment anything nondeterministic gets into the core.
+
+## Running the fuzzer
+
+```sh
+cargo sim
+```
+
+10,000 seeds × 500 steps — crashes, lost responses, duplicate deliveries, out-of-order
+events, clock jumps — against `check_invariants()` after every transition. Roughly two
+seconds.
+
+A run also fails if any `sometimes!` marker never fired: that means the fuzzer never
+reached an interesting state, and a green result would be meaningless. See
+`coverage::EXPECTED`.
+
+## Triage
+
+```
+issue #7 "Support GitLab as a third forge"
+  → clone the repo, read it
+  → verdict HARD, spec written to .lazyman/7.md
+  → comment: the three questions that decide the size of the job
+  → parked in AwaitingPlan until a developer answers
+```
+
+Sessions run with `CLAUDE_CONFIG_DIR` pointing at a directory holding credentials and
+nothing else, so a hook in the operator's own `~/.claude` cannot change a verdict.
+
+Verdicts are **not** deterministic — the same issue can come back UNCLEAR on one run and
+HARD on the next. Both route to a human, so that costs nothing; the flip that would
+matter is EASY vs not-EASY, and `calibrate` is how you measure it before trusting it.
+
+## Calibration
+
+The gate on phase 2. Triage the last N *closed* issues, read-only, and put each verdict
+next to what actually happened:
+
+```sh
+lazyman calibrate 30
+```
+
+```
+issue   verdict    days   cmts  title
+3       UNCLEAR       0      1  Make it faster
+2       UNCLEAR       0      1  Fix the crash on empty search
+```
+
+Nothing here decides whether a verdict was right — you do. Look for EASY on issues that
+took many days or many comments. Those are the misses that matter, and if triage cannot
+spot them, auto-PRs would only industrialise the error.
+
+## Dev environment
+
+```sh
+./docker/dev.sh          # gitea + a token + a seeded repo + issues + lazyman
+./docker/dev.sh reset    # wipe it
+```
+
+Dashboard on `:8080`, Gitea on `:3000` (`lazy` / `lazypass123`). `SEED_REPO` picks which
+repo gets pushed into Gitea for lazyman to watch; it defaults to this working copy.
+
+With that running, the live-forge tests — the ones the simulator structurally cannot
+cover, because they check whether the *forge* behaves as assumed rather than whether we
+do:
+
+```sh
+set -a; . docker/.env; set +a
+LAZYMAN_BASE_URL=http://localhost:3000/api/v1 cargo test -p lazyman -- --ignored
+```
+
+## Production
+
+Two environment variables differ. Nothing else.
+
+```sh
+LAZYMAN_FORGE=github
+LAZYMAN_BASE_URL=https://api.github.com
+LAZYMAN_REPO=owner/name
+LAZYMAN_TOKEN=...          # fine-grained PAT: issues rw, contents rw, pull requests rw
+LAZYMAN_POLL_SECS=60
+```
+
+Plus `LAZYMAN_CLONE_URL` (triage reads the repo) and `LAZYMAN_CLAUDE_CONFIG_DIR`.
+
+lazyman never merges. There is no code path that merges.

@@ -1,0 +1,67 @@
+# Dev environment. Gitea gives real issues, real PRs and a real REST API offline, so
+# the only difference between dev and prod is two environment variables.
+#
+# Run `./docker/dev.sh` rather than `docker compose up` — the token has to exist before
+# lazyman starts, and dev.sh is what creates it.
+
+services:
+  gitea:
+    image: gitea/gitea:1.24
+    environment:
+      USER_UID: 1000
+      USER_GID: 1000
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__server__ROOT_URL: http://localhost:3000/
+      GITEA__server__OFFLINE_MODE: "true"
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      # A dev container that never leaves the laptop. Do not copy this to anything real.
+      GITEA__log__LEVEL: Warn
+    ports:
+      - "3000:3000"
+    volumes:
+      - gitea:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/api/healthz"]
+      interval: 3s
+      timeout: 2s
+      retries: 30
+
+  lazyman:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    # required:false matters — .env is created by dev.sh *after* it has run
+    # `compose exec` against gitea to mint the token. A mandatory env_file makes every
+    # compose command fail until the file exists, including the one that creates it.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      LAZYMAN_FORGE: gitea
+      # Container-to-container, so `gitea` not `localhost`. The /api/v1 suffix is the
+      # only path difference from GitHub — see crates/lazyman/src/forge.rs.
+      LAZYMAN_BASE_URL: http://gitea:3000/api/v1
+      LAZYMAN_POLL_SECS: "10"
+      LAZYMAN_DB: /data/lazyman.db
+      LAZYMAN_BIND: 0.0.0.0:8080
+      LAZYMAN_WORKDIR: /data/clone
+      LAZYMAN_CLONE_URL: http://lazy:lazypass123@gitea:3000/lazy/target.git
+      LAZYMAN_FIXTURES: /data/fixtures
+      # Triage runs with ONLY these settings — never the operator's ~/.claude. Otherwise
+      # a stray SessionStart hook on the host machine silently changes triage verdicts.
+      LAZYMAN_CLAUDE_CONFIG_DIR: /claude
+      HOME: /data
+    ports:
+      - "8080:8080"
+    volumes:
+      - lazyman:/data
+      # Credentials only, copied in by dev.sh. Writable: the CLI refreshes tokens and
+      # keeps session state here, and a read-only config dir makes it fail at startup.
+      - ./claude-config:/claude
+    depends_on:
+      gitea:
+        condition: service_healthy
+
+volumes:
+  gitea:
+  lazyman:

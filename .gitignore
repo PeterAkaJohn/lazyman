@@ -1,0 +1,5 @@
+/target
+
+# dev environment secrets — minted by docker/dev.sh, never committed
+docker/.env
+docker/claude-config/
