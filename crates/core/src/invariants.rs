@@ -33,16 +33,29 @@ impl World {
                 assert!(iss.head.is_some(), "I1: issue {id} has a PR but no commit");
             }
 
-            // I12 — the gate only ever applies to HARD issues, and approving a plan
-            // must never have produced code: HARD work belongs to a person.
+            // I12 — HARD work belongs to a person, so a HARD verdict never sends the
+            // machine to write code.
+            //
+            // Stated as "no in-flight solve", NOT "no PR exists". The fuzzer found the
+            // difference: an issue can be triaged EASY, get a PR, quarantine, be released
+            // by a human, and be re-triaged HARD — at which point the PR exists
+            // legitimately and predates the verdict. Asserting `pr.is_none()` there would
+            // be asserting a history that never happened, and the honest fix is not to
+            // clear the PR (that risks opening a second one, I1) but to assert the thing
+            // that is actually guaranteed.
+            if iss.verdict == Some(crate::world::Verdict::Hard) {
+                assert!(
+                    !matches!(iss.state, State::Solving | State::Verifying),
+                    "I12: HARD issue {id} is in {:?} — lazyman is writing code for it",
+                    iss.state
+                );
+            }
             if iss.state == State::PlanOk {
                 assert_eq!(
                     iss.verdict,
                     Some(crate::world::Verdict::Hard),
                     "I12: issue {id} reached PlanOk without being judged HARD"
                 );
-                assert!(iss.pr.is_none(), "I12: lazyman opened a PR for HARD issue {id}");
-                assert!(iss.head.is_none(), "I12: lazyman wrote code for HARD issue {id}");
             }
 
             // I11 — a repeatedly failing issue is parked, never retried forever.

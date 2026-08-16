@@ -5,8 +5,10 @@
 //! Solve and verify still land in phase 2.
 //!
 //! ```text
-//! lazyman              run the daemon
-//! lazyman calibrate 30 triage the last 30 CLOSED issues read-only and print a table
+//! lazyman                  run the daemon
+//! lazyman calibrate 30     triage the last 30 CLOSED issues read-only, print a table
+//! lazyman check 43         CI gate: criteria ticked, and a HARD plan approved
+//! lazyman chat 43 "..."    argue with the change; lazyman revises and re-verifies
 //! ```
 
 use std::env;
@@ -38,6 +40,21 @@ fn env_or(key: &str, default: &str) -> String {
 #[tokio::main]
 async fn main() -> R<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+
+    // `chat` is a thin client: it talks to a running daemon rather than doing any work
+    // itself, so it needs a URL and a token and nothing else. That is the whole point —
+    // the developer runs it from their laptop; the container does the work.
+    if args.first().map(String::as_str) == Some("chat") {
+        let issue = args
+            .get(1)
+            .and_then(|s| s.trim_start_matches('#').parse().ok())
+            .ok_or("usage: lazyman chat <issue> \"what you want changed\"")?;
+        let message = args[2..].join(" ");
+        if message.trim().is_empty() {
+            return Err("say what you want changed: lazyman chat 43 \"use the existing helper\"".into());
+        }
+        return chat(issue, &message).await;
+    }
 
     // `check` runs in CI, where none of the daemon's configuration exists. Dispatch it
     // before any of that is required.
@@ -184,6 +201,75 @@ async fn calibrate(ctx: Arc<Ctx>, n: usize) -> R<()> {
     println!("\nLook for EASY verdicts on issues that took many days or many comments.");
     println!("Those are the misses that matter — everything else is cheap to be wrong about.");
     Ok(())
+}
+
+/// Push back on a change, from a terminal.
+///
+/// The adoption lever for the whole project: a tool that only ever blocks you is a
+/// policeman, and people route around policemen. This is the half where you get to
+/// argue, and lazyman does the work again with your objection in hand.
+async fn chat(issue: u64, message: &str) -> R<()> {
+    let base = env_or("LAZYMAN_URL", "http://localhost:8080");
+    let token = env::var("LAZYMAN_DASHBOARD_TOKEN")
+        .map_err(|_| "LAZYMAN_DASHBOARD_TOKEN is required — the same one the dashboard uses")?;
+    let who = env::var("LAZYMAN_WHO")
+        .or_else(|_| env::var("USER"))
+        .unwrap_or_else(|_| "someone".into());
+    let http = reqwest::Client::new();
+
+    let resp = http
+        .post(format!("{base}/api/chat/{issue}"))
+        .header("X-Lazyman-Token", &token)
+        .header("X-Lazyman-Who", &who)
+        .json(&serde_json::json!({ "message": message }))
+        .send()
+        .await
+        .map_err(|e| format!("could not reach lazyman at {base}: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("{}: {}", resp.status(), resp.text().await.unwrap_or_default()).into());
+    }
+    println!("#{issue} · sent as {who}
+");
+
+    // Follow the same activity feed the dashboard shows. Polling rather than streaming:
+    // the daemon already publishes this for the browser, so there is nothing to add.
+    let mut shown = 0usize;
+    let mut idle = 0u32;
+    loop {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let Ok(r) = http.get(format!("{base}/api/state")).send().await else { continue };
+        let Ok(v) = r.json::<serde_json::Value>().await else { continue };
+
+        let lines = v["activity"][issue.to_string()].as_array().cloned().unwrap_or_default();
+        for l in lines.iter().skip(shown) {
+            println!("  {}", l.as_str().unwrap_or_default());
+        }
+        if lines.len() > shown {
+            shown = lines.len();
+            idle = 0;
+        } else {
+            idle += 1;
+        }
+
+        let state = v["world"]["issues"][issue.to_string()]["state"].as_str().unwrap_or("");
+        let busy = matches!(state, "Triaging" | "Solving" | "Verifying" | "Grading");
+        if !busy && idle >= 2 {
+            println!("
+#{issue} is now {state}.");
+            // A settled state that is not an open PR means a human is wanted.
+            if state == "VerifyFailed" || state == "Quarantined" {
+                return Err(format!("#{issue} needs attention — see the issue thread").into());
+            }
+            return Ok(());
+        }
+        // Roughly ten minutes of silence with nothing in flight.
+        if idle > 200 {
+            println!("
+Still {state}; leaving it running.");
+            return Ok(());
+        }
+    }
 }
 
 /// The gate, with teeth. Run from CI on a pull request; a non-zero exit blocks the merge.

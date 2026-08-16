@@ -18,6 +18,15 @@ Title: {TITLE}
 
 {COMMENTS}
 
+## What the developer has told you
+
+{FEEDBACK}
+
+If there is anything here, it outranks the spec and it outranks your own earlier
+judgement. A developer took the time to push back on this change; the worst possible
+response is to acknowledge it and then do the same thing again. If you think they are
+wrong, say so plainly in your final message — but do what they asked.
+
 ## How to work
 
 Read the code you are about to change, and its callers, before editing. The spec was

@@ -71,7 +71,10 @@ impl State {
             // A requirements edit re-plans an already-open PR.
             PrOpen => next == Solving,
             VerifyFailed => matches!(next, Solving | Triaging),
-            Quarantined => false,
+            // Only a human gets an issue out of quarantine, and only back to the start.
+            // Nothing automatic may do this — the counter exists to stop a poisoned issue
+            // crash-looping the daemon, and an automatic escape defeats it.
+            Quarantined => next == Triaging,
         }
     }
 }
@@ -130,6 +133,9 @@ pub enum Event {
     ClientReplied(IssueId),
     /// A developer answered a HARD issue with their approach.
     PlanSubmitted(IssueId),
+    /// A developer pushed back via `lazyman chat`. Their words are already stored by the
+    /// shell; this only says that work should resume.
+    ChatRequested(IssueId),
     GradeDone { issue: IssueId, passed: bool, message: String },
     TriageDone { issue: IssueId, verdict: Verdict, message: String },
     SolveDone { issue: IssueId, head: Option<Sha> },
@@ -418,6 +424,34 @@ impl World {
                 let mut out = self.drive(id);
                 out.push(Effect::Persist);
                 out
+            }
+
+            Event::ChatRequested(id) => {
+                let Some(iss) = self.issues.get(&id) else { return Vec::new() };
+                match iss.state {
+                    // Revise an open PR, or retry after a failed verification.
+                    State::PrOpen | State::VerifyFailed => {
+                        self.set_state(id, State::Solving);
+                        let mut out = self.drive(id);
+                        out.push(Effect::Persist);
+                        out
+                    }
+                    // The operator override. Quarantine is otherwise permanent, which
+                    // leaves an issue stranded after a transient outage burns three
+                    // retries — this is the only way back, and it is deliberately manual.
+                    State::Quarantined => {
+                        sometimes!("quarantined issue released by a human");
+                        self.issues.get_mut(&id).unwrap().failures = 0;
+                        self.set_state(id, State::Triaging);
+                        let mut out = self.drive(id);
+                        out.push(Effect::Persist);
+                        out
+                    }
+                    // Already working, or waiting on someone else. The feedback is stored
+                    // and the next solve picks it up; interrupting a running session to
+                    // apply it would race a subprocess for no benefit.
+                    _ => vec![Effect::Persist],
+                }
             }
 
             Event::GradeDone { issue: id, passed, message } => {

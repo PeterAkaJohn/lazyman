@@ -62,6 +62,7 @@ pub mod coverage {
         "plan approved",
         "UNCLEAR answered, re-triaged",
         "issue quarantined after repeated failures",
+        "quarantined issue released by a human",
         "stuck in-flight op re-driven after timeout",
     ];
 

@@ -266,6 +266,7 @@ async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<(Option<
 
     let issue = ctx.forge.issue(id).await?;
     let prompt = SOLVE_PROMPT
+        .replace("{FEEDBACK}", &feedback(ctx, id))
         .replace("{SPEC}", &spec_md)
         .replace("{NUMBER}", &id.to_string())
         .replace("{TITLE}", &issue.title)
@@ -450,6 +451,34 @@ fn pr_body(ctx: &Arc<Ctx>, issue: u64) -> String {
     }
     body.push_str(&format!("\nSpec: `.lazyman/{issue}.md` in this diff. Opened by lazyman, which never merges.\n"));
     body
+}
+
+/// Everything a developer has said through `lazyman chat`, oldest first.
+///
+/// Kept and replayed rather than resumed as a Claude session: sessions live in the
+/// container's config dir and expire, while this survives a restart and applies to every
+/// future solve. A developer should not have to make the same point twice.
+pub fn feedback(ctx: &Arc<Ctx>, id: u64) -> String {
+    let raw = ctx.store.get(&format!("chat:{id}")).ok().flatten().unwrap_or_default();
+    let msgs: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    if msgs.is_empty() {
+        return "(nothing yet)".into();
+    }
+    msgs.iter()
+        .enumerate()
+        .map(|(i, m)| format!("{}. {m}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Append one message. Append-only: earlier feedback still applies.
+pub fn push_feedback(ctx: &Arc<Ctx>, id: u64, message: &str) -> R<usize> {
+    let key = format!("chat:{id}");
+    let raw = ctx.store.get(&key)?.unwrap_or_default();
+    let mut msgs: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    msgs.push(message.trim().to_string());
+    ctx.store.put(&key, &serde_json::to_string(&msgs)?)?;
+    Ok(msgs.len())
 }
 
 /// Comments on the issue that are not lazyman's own.

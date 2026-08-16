@@ -25,6 +25,7 @@ pub async fn serve(ctx: Arc<Ctx>, bind: &str) {
         .route("/api/login", post(login))
         .route("/api/spec/{issue}", get(read_spec).put(write_spec))
         .route("/api/audit", get(audit))
+        .route("/api/chat/{issue}", post(chat))
         .with_state(ctx);
 
     let listener = tokio::net::TcpListener::bind(bind).await.expect("bind dashboard");
@@ -52,6 +53,10 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, v)| v.to_string())
 }
 
+fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    Some(headers.get(name)?.to_str().ok()?.to_string())
+}
+
 /// Constant-time comparison. The secret is long-lived and compared on every request, so
 /// it does not get a byte-at-a-time early exit. Length is not hidden and does not matter.
 fn secret_eq(a: &str, b: &str) -> bool {
@@ -71,11 +76,16 @@ fn may_write(ctx: &Ctx, headers: &HeaderMap) -> Result<String, (StatusCode, Stri
             "Editing is disabled: set LAZYMAN_DASHBOARD_TOKEN to turn it on.".into(),
         ));
     };
-    let given = cookie(headers, "lazyman_token").unwrap_or_default();
+    // Cookie from the browser, header from the CLI. Same secret either way.
+    let given = header(headers, "x-lazyman-token")
+        .or_else(|| cookie(headers, "lazyman_token"))
+        .unwrap_or_default();
     if !secret_eq(&given, expected) {
         return Err((StatusCode::UNAUTHORIZED, "Sign in to edit requirements.".into()));
     }
-    let who = cookie(headers, "lazyman_who").unwrap_or_default();
+    let who = header(headers, "x-lazyman-who")
+        .or_else(|| cookie(headers, "lazyman_who"))
+        .unwrap_or_default();
     let who = who.trim();
     if who.is_empty() {
         return Err((StatusCode::UNAUTHORIZED, "Say who you are before editing.".into()));
@@ -149,6 +159,52 @@ async fn audit(State(ctx): State<Arc<Ctx>>) -> impl IntoResponse {
     match ctx.store.audit_tail(100) {
         Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct Chat {
+    message: String,
+}
+
+/// A developer arguing with the change lazyman made.
+///
+/// Returns immediately: a solve takes minutes, and holding an HTTP request open for that
+/// is a worse contract than letting the CLI follow the activity feed.
+async fn chat(
+    State(ctx): State<Arc<Ctx>>,
+    Path(issue): Path<u64>,
+    headers: HeaderMap,
+    Json(body): Json<Chat>,
+) -> impl IntoResponse {
+    let who = match may_write(&ctx, &headers) {
+        Ok(w) => w,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
+    let message = body.message.trim();
+    if message.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Say something.").into_response();
+    }
+    if !ctx.world.lock().await.issues.contains_key(&issue) {
+        return (StatusCode::NOT_FOUND, "lazyman does not know that issue.").into_response();
+    }
+
+    let n = match crate::daemon::push_feedback(&ctx, issue, message) {
+        Ok(n) => n,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let _ = ctx.store.audit(now_ms(), issue, &who, &format!("chat: {}", truncate(message, 120)));
+    let _ = ctx.tx.send(Event::ChatRequested(issue));
+    ctx.say(format!("#{issue} feedback from {who}: {}", truncate(message, 80))).await;
+
+    (StatusCode::ACCEPTED, Json(serde_json::json!({ "messages": n }))).into_response()
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    let one = s.replace('\n', " ");
+    match one.char_indices().nth(n) {
+        Some((i, _)) => format!("{}…", &one[..i]),
+        None => one,
     }
 }
 

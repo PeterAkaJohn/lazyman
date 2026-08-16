@@ -88,6 +88,8 @@ impl Sim {
                 Event::IssueSeen { id, title: format!("issue {id}") }
             }
             4 if !ids.is_empty() => Event::ClientReplied(*rng.pick(&ids)),
+            // A developer pushing back, including on issues that quarantined.
+            7 if !ids.is_empty() => Event::ChatRequested(*rng.pick(&ids)),
             // A developer answering a HARD issue with their approach.
             6 => {
                 let waiting: Vec<IssueId> = w
