@@ -170,11 +170,34 @@ impl Effect {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct World {
     pub cursor: IssueId,
     pub now_ms: u64,
     pub issues: BTreeMap<IssueId, Issue>,
+    /// The branch pull requests are opened against.
+    ///
+    /// It lives here rather than in the shell because `Effect::OpenPr` decides it, and
+    /// the shell substituting its own value would be the shell making a decision
+    /// (CLAUDE.md rule 1). It was hardcoded to "main", so a repo whose default branch is
+    /// `master` had every PR opened against a branch that does not exist.
+    #[serde(default = "main_branch")]
+    pub base_branch: String,
+}
+
+fn main_branch() -> String {
+    "main".to_string()
+}
+
+impl Default for World {
+    fn default() -> Self {
+        World {
+            cursor: 0,
+            now_ms: 0,
+            issues: BTreeMap::new(),
+            base_branch: main_branch(),
+        }
+    }
 }
 
 /// What gets persisted. The whole world, because at this scale it is a few kilobytes.
@@ -231,7 +254,7 @@ impl World {
                     Effect::OpenPr {
                         issue: id,
                         head: iss.branch(),
-                        base: "main".into(),
+                        base: self.base_branch.clone(),
                         title: iss.title.clone(),
                     }
                 } else {

@@ -325,35 +325,6 @@ fn parse_verdict(text: &str) -> R<(bool, String)> {
     Ok((passed, message.to_string()))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_verdict;
-
-    #[test]
-    fn reads_both_verdicts() {
-        // PASS is the branch that opens the gate, and until a grader actually emits one
-        // it is untested in production — so it is pinned here rather than hoped for.
-        let (ok, msg) = parse_verdict("VERDICT: PASS\n\nLooks right. Watch the migration.").unwrap();
-        assert!(ok);
-        assert_eq!(msg, "Looks right. Watch the migration.");
-
-        let (ok, msg) = parse_verdict("verdict: revise\n\nStep 3 misses four callers.").unwrap();
-        assert!(!ok);
-        assert!(msg.starts_with("Step 3"));
-
-        // Models bold and head their verdicts; neither may block a plan.
-        assert!(parse_verdict("**VERDICT: PASS**\n\nfine").unwrap().0);
-        assert!(parse_verdict("## VERDICT: PASS\n\nfine").unwrap().0);
-        assert!(!parse_verdict("**VERDICT: REVISE**\n\nno").unwrap().0);
-    }
-
-    #[test]
-    fn rejects_a_reply_with_no_verdict_or_no_message() {
-        assert!(parse_verdict("I think this plan is fine really").is_err());
-        assert!(parse_verdict("VERDICT: PASS").is_err(), "a verdict with no message is not usable");
-        assert!(parse_verdict("VERDICT: MAYBE\n\nhmm").is_err());
-    }
-}
 
 /// Run the spec's `## Verify` commands against what was actually pushed.
 ///
@@ -582,5 +553,35 @@ pub async fn tick_loop(ctx: Arc<Ctx>, every: Duration) {
     loop {
         tokio::time::sleep(every).await;
         let _ = ctx.tx.send(Event::Tick(now_ms()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_verdict;
+
+    #[test]
+    fn reads_both_verdicts() {
+        // PASS is the branch that opens the gate, and until a grader actually emits one
+        // it is untested in production — so it is pinned here rather than hoped for.
+        let (ok, msg) = parse_verdict("VERDICT: PASS\n\nLooks right. Watch the migration.").unwrap();
+        assert!(ok);
+        assert_eq!(msg, "Looks right. Watch the migration.");
+
+        let (ok, msg) = parse_verdict("verdict: revise\n\nStep 3 misses four callers.").unwrap();
+        assert!(!ok);
+        assert!(msg.starts_with("Step 3"));
+
+        // Models bold and head their verdicts; neither may block a plan.
+        assert!(parse_verdict("**VERDICT: PASS**\n\nfine").unwrap().0);
+        assert!(parse_verdict("## VERDICT: PASS\n\nfine").unwrap().0);
+        assert!(!parse_verdict("**VERDICT: REVISE**\n\nno").unwrap().0);
+    }
+
+    #[test]
+    fn rejects_a_reply_with_no_verdict_or_no_message() {
+        assert!(parse_verdict("I think this plan is fine really").is_err());
+        assert!(parse_verdict("VERDICT: PASS").is_err(), "a verdict with no message is not usable");
+        assert!(parse_verdict("VERDICT: MAYBE\n\nhmm").is_err());
     }
 }

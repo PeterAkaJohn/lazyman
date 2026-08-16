@@ -84,7 +84,7 @@ async fn main() -> R<()> {
 
     // Restart is the normal path, not the exception. Anything in flight when the process
     // died is re-driven here, and every re-driven effect is idempotent (CLAUDE.md rule 4).
-    let (world, pending) = match store.load()? {
+    let (mut world, pending) = match store.load()? {
         Some(snap) => {
             let (w, effects) = World::recover(snap);
             println!("recovered {} issue(s), re-driving {} effect(s)", w.issues.len(), effects.len());
@@ -92,6 +92,10 @@ async fn main() -> R<()> {
         }
         None => (World::new(), Vec::new()),
     };
+
+    // Configuration injection, not a decision: the deployment's base branch is the
+    // truth, and a snapshot written before this field existed defaults to "main".
+    world.base_branch = branch.clone();
 
     let (tx, rx) = mpsc::unbounded_channel();
     let ctx = Arc::new(Ctx {
