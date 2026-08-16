@@ -554,6 +554,52 @@ data. Worth remembering when the phase 4 dashboard starts writing this file too.
 HARD path. Developer submits a plan, Claude grades it against the code, revises until it
 passes. The gate has teeth via a required CI check, not politeness.
 
+**Status: shipped, verified live.** Issue #9 ("watch several repos from one daemon") was
+graded five times and approved on the fifth. Every REVISE was substantively correct and
+raised *new* ground — this was not one objection restated.
+
+Round 1 rejected a plausible three-day plumbing plan by naming, with file and line, four
+core invariants it would break. Round 2 caught that `BTreeMap<(RepoId, IssueId), _>`
+cannot round-trip through `serde_json` at all and would fail on the **write** side. Round
+3 caught that `serde_json` is a *dev*-dependency of `lazyman-core`, so a core function
+taking a `serde_json::Value` would not compile under rule 0. Round 4 caught that the
+migration covered the snapshot but not the `kv` rows in the same database, and that the
+manual verification as written would sail straight past it because booting is not the
+failure. The approval says "Start Monday" and lists four things to keep an eye on that do
+not change the shape.
+
+The estimate moved 3 → 8 → 11 → 12 → 13 days with a named reason at each step. Catching
+that on day one, rather than on day 40, is the entire premise of this project.
+
+**lazyman never writes the code for a HARD issue.** `PlanOk` is a settled state meaning
+"a human may now start", and I12 asserts it: only a HARD issue reaches it, with no commit
+and no PR. Approving a plan unblocks a person; it does not hand the work to a machine.
+
+**The gate found two real bugs in lazyman's own code** while reviewing someone else's
+plan against it:
+
+1. `spawn_blocking(..).await` is `Result<R<()>, JoinError>` — two layers. Only the outer
+   was checked, so a failing SQLite write stopped persistence **silently** and recovery
+   would restore stale state with nothing in the log. The entire crash-safety story rests
+   on that snapshot.
+2. `Effect::OpenPr` hardcoded `base: "main"`, so a client repo whose default branch is
+   `master` had every PR opened against a branch that does not exist.
+
+Both are fixed and regression-tested. A reviewer good enough to gate plans turns out to
+be good enough to review the gatekeeper.
+
+**Cost and convergence, honestly.** ~$1.90 for the HARD triage and ~$5.30 across five
+grading rounds. Five rounds is a lot of wall-clock for one ticket. The bar is not
+miscalibrated — each round earned its rejection — but this was a genuinely large change,
+and how fast the gate converges on a *small* HARD issue is untested. Watch that before
+turning it on for a team: a gate that is right but takes a week to say yes will be routed
+around, and a gate people route around is worse than none.
+
+The PASS path is pinned three ways so it cannot silently break: `parse_verdict` unit
+tests (including markdown-wrapped verdicts, which would otherwise quarantine an approved
+plan after three failed gradings), I12 in the simulator across 10,000 seeds, and now one
+observed live approval.
+
 ### Phase 4 — editable requirements
 Dashboard writes to the spec, bumps `SPEC-VERSION`, re-plans, force-pushes the branch,
 updates the PR body, logs who changed what.

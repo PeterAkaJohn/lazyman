@@ -4,7 +4,7 @@ A daemon that watches a repo's issues, decides which ones actually need a develo
 does the ones that don't, and refuses to let the ones that do start until someone has
 thought them through.
 
-**Status: phase 2 shipped.** The EASY path runs unattended, end to end: Claude reads
+**Status: phase 3 shipped.** The EASY path runs unattended, end to end: Claude reads
 the repo, classifies the issue, writes a spec, makes the change, runs the spec's own
 checks, and opens a pull request — but only if those checks pass. Unclear issues get
 questions instead; hard ones get parked for a plan.
@@ -77,6 +77,33 @@ branch cannot have their work discarded by a race.
 spec's own commands, so a missing toolchain reads as a failing check and nothing ever
 opens. `docker/Dockerfile` carries Rust because lazyman watches a Rust repo; point it at
 a Node or Python repo and that stage changes.
+
+## The HARD path
+
+An issue triage judges HARD never reaches the machine. A developer replies with their
+approach, and Claude grades it against the actual code:
+
+```
+issue #9 "Watch several repos from one daemon"
+  → triage: HARD, parked awaiting a plan
+  → developer replies:  "config change, loop the repos, ~3 days"
+  → REVISE: names four core invariants that breaks, with file and line
+  → ... four rounds, estimate moves 3 → 8 → 11 → 12 → 13 days
+  → APPROVED: "Start Monday", four things to watch
+```
+
+lazyman writes no code for these. `PlanOk` means "a human may now start".
+
+The gate has teeth because CI enforces it, not because it asks nicely:
+
+```sh
+lazyman check 9
+```
+
+Fails the build on an unticked criterion, on a missing spec, and on a HARD issue whose
+latest plan verdict is not an approval. Needs a token and nothing else — no daemon, no
+database. Wire it up with `.github/workflows/lazyman.yml` and mark it required in branch
+protection, or it is decoration again.
 
 ## Calibration
 
