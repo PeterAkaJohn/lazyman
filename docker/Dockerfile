@@ -35,6 +35,11 @@ RUN apt-get update \
  && npm install -g @anthropic-ai/claude-code \
  && npm cache clean --force
 
+# The base image ships the cargo-clippy binary but does not register it as a rustup
+# component, so the proxy refuses it with "not installed for the toolchain" — and a spec
+# whose Verify block lints then fails for a reason that has nothing to do with the change.
+RUN rustup component add clippy rustfmt
+
 COPY --from=build /src/target/release/lazyman /usr/local/bin/lazyman
 
 # The Claude CLI refuses --dangerously-skip-permissions when running as root, so the

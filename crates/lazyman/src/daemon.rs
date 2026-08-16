@@ -380,7 +380,14 @@ async fn verify(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String)> {
     ctx.note(id, format!("verify: {} line(s)", spec.verify.len()));
 
     let (ok, out) = run_check(ctx.git.dir(), &script).await;
-    Ok((ok, tail(&out, if ok { 2000 } else { 4000 })))
+    if ok {
+        return Ok((true, tail(&out, 2000)));
+    }
+    // Lead with the line it died on. A failing `cargo` run buries the actual error under
+    // thousands of characters of download and compile chatter, and the whole value of
+    // this comment is that a human can see what broke without scrolling.
+    let last = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("(no output)");
+    Ok((false, format!("{last}\n\n<details><summary>full output</summary>\n\n```\n{}\n```\n</details>", tail(&out, 4000))))
 }
 
 /// Run one spec command in the clone.
