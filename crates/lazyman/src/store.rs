@@ -23,7 +23,11 @@ impl Store {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS audit (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ts INTEGER NOT NULL, issue INTEGER NOT NULL,
+                 who TEXT NOT NULL, note TEXT NOT NULL);",
         )?;
         Ok(Store { conn: Mutex::new(conn) })
     }
@@ -68,6 +72,35 @@ impl Store {
             Some(row) => Ok(Some(row.get(0)?)),
             None => Ok(None),
         }
+    }
+
+    /// Who changed what, and when.
+    ///
+    /// Append-only and never read by the state machine — this exists so that when a
+    /// requirement changes under a developer mid-solve, there is a record of who did it
+    /// and what it was before. Editing requirements without that is how the argument on
+    /// day 40 becomes unresolvable.
+    pub fn audit(&self, ts: u64, issue: u64, who: &str, note: &str) -> R<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO audit (ts, issue, who, note) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![ts as i64, issue as i64, who, note],
+        )?;
+        Ok(())
+    }
+
+    pub fn audit_tail(&self, limit: usize) -> R<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut q = conn
+            .prepare("SELECT ts, issue, who, note FROM audit ORDER BY id DESC LIMIT ?1")?;
+        let rows = q.query_map(rusqlite::params![limit as i64], |r| {
+            Ok(serde_json::json!({
+                "ts": r.get::<_, i64>(0)?,
+                "issue": r.get::<_, i64>(1)?,
+                "who": r.get::<_, String>(2)?,
+                "note": r.get::<_, String>(3)?,
+            }))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn load(&self) -> R<Option<World>> {

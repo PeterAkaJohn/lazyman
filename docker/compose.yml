@@ -51,6 +51,9 @@ services:
       # a stray SessionStart hook on the host machine silently changes triage verdicts.
       LAZYMAN_CLAUDE_CONFIG_DIR: /claude
       HOME: /data
+      # Editing requirements is OFF unless this is set — an unconfigured deployment
+      # must not default to "anyone may rewrite the requirements".
+      LAZYMAN_DASHBOARD_TOKEN: devtoken
     ports:
       - "8080:8080"
     volumes:

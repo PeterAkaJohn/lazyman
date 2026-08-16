@@ -106,6 +106,6 @@ fi
 echo "==> lazyman"
 docker compose up -d --build lazyman
 echo
-echo "dashboard  http://localhost:8080"
+echo "dashboard  http://localhost:8080   (edit token: devtoken)"
 echo "gitea      $GITEA  ($USER / $PASS)"
 echo "logs       docker compose -f docker/compose.yml logs -f lazyman"

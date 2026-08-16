@@ -164,6 +164,21 @@ impl Forge {
         }
     }
 
+    /// Keep an open PR's body in step with the spec.
+    ///
+    /// Without this, editing requirements silently leaves a reviewer reading the
+    /// criteria the change was originally written against — the worst kind of stale,
+    /// because it looks authoritative.
+    pub async fn update_pr(&self, pr: u64, body: &str) -> R<()> {
+        let url = self.url(&format!("/pulls/{pr}"));
+        self.auth(self.http.patch(&url))
+            .json(&serde_json::json!({ "body": body }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     async fn find_pr(&self, head: &str) -> R<Option<u64>> {
         let url = self.url("/pulls?state=open&limit=100&per_page=100");
         let prs: Vec<serde_json::Value> =

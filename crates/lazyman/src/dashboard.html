@@ -6,13 +6,13 @@
 <title>lazyman</title>
 <style>
   :root {
-    --bg:#fbfbfa; --panel:#fff; --ink:#1c1b19; --dim:#6d6a65; --line:#e5e2dd;
-    --blue:#3b6ea5; --amber:#9a6a00; --green:#2f6b3a; --red:#a33a2e; --grey:#6d6a65;
+    --bg:#fbfbfa; --panel:#fff; --ink:#1c1b19; --dim:#6d6a65; --line:#e5e2dd; --sunk:#f4f2ef;
+    --blue:#3b6ea5; --amber:#9a6a00; --green:#2f6b3a; --red:#a33a2e;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg:#16161a; --panel:#1e1e23; --ink:#e8e6e3; --dim:#918d87; --line:#2e2e35;
-      --blue:#7aa7d9; --amber:#d6a340; --green:#6fbf7f; --red:#e07a6c; --grey:#918d87;
+      --bg:#16161a; --panel:#1e1e23; --ink:#e8e6e3; --dim:#918d87; --line:#2e2e35; --sunk:#17171b;
+      --blue:#7aa7d9; --amber:#d6a340; --green:#6fbf7f; --red:#e07a6c;
     }
   }
   * { box-sizing: border-box; }
@@ -31,12 +31,14 @@
        color:var(--dim); font-weight:600; padding:.7rem .9rem; border-bottom:1px solid var(--line); }
   td { padding:.65rem .9rem; border-bottom:1px solid var(--line); }
   tr:last-child td { border-bottom:0; }
+  tbody tr.pick { cursor:pointer; }
+  tbody tr.pick:hover { background:var(--sunk); }
   .num { color:var(--dim); }
   .badge { display:inline-block; padding:.12rem .5rem; border-radius:99px; font-size:.72rem;
            font-weight:600; border:1px solid currentColor; }
   .New,.Triaging,.Solving,.Verifying,.Grading { color:var(--blue); }
   .AwaitingClient,.AwaitingPlan { color:var(--amber); }
-  .PrOpen { color:var(--green); }
+  .PrOpen,.PlanOk { color:var(--green); }
   .VerifyFailed,.Quarantined { color:var(--red); }
   pre { margin:0; padding:.9rem; font:12.5px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;
         color:var(--dim); max-height:20rem; overflow:auto; white-space:pre-wrap; }
@@ -48,6 +50,27 @@
   .act ol { margin:0; padding-left:1.1rem; font:12.5px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace; }
   .act li { color:var(--dim); }
   .act li:last-child { color:var(--ink); }
+
+  .bar { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; padding:.7rem .9rem; }
+  input, textarea, button {
+    font:inherit; color:inherit; background:var(--panel);
+    border:1px solid var(--line); border-radius:6px; padding:.4rem .6rem;
+  }
+  input { min-width:9rem; }
+  textarea {
+    width:100%; min-height:26rem; resize:vertical; background:var(--sunk);
+    font:12.5px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace; border-radius:0; border:0;
+    border-top:1px solid var(--line); padding:.9rem;
+  }
+  button { cursor:pointer; font-weight:600; }
+  button.primary { background:var(--ink); color:var(--bg); border-color:var(--ink); }
+  button:disabled { opacity:.45; cursor:default; }
+  .msg { font-size:.82rem; color:var(--dim); }
+  .msg.bad { color:var(--red); }
+  .msg.good { color:var(--green); }
+  .warn { padding:.7rem .9rem; font-size:.82rem; color:var(--amber);
+          border-bottom:1px solid var(--line); }
+  #editor { display:none; }
 </style>
 </head>
 <body>
@@ -66,28 +89,63 @@
     <div class="empty" id="empty">No issues yet. Open one in the forge.</div>
   </div>
 
+  <h2 id="editorHead">Requirements</h2>
+  <div class="card" id="editor">
+    <div class="warn" id="editorWarn"></div>
+    <div class="bar">
+      <strong id="editorTitle"></strong>
+      <span class="msg" id="editorVer"></span>
+      <span style="flex:1"></span>
+      <span class="msg" id="editorMsg"></span>
+      <button id="reload">Reload</button>
+      <button id="save" class="primary">Save &amp; re-plan</button>
+      <button id="close">Close</button>
+    </div>
+    <textarea id="md" spellcheck="false"></textarea>
+  </div>
+  <div class="card" id="signin" style="display:none">
+    <div class="bar">
+      <span class="msg">Sign in to edit requirements.</span>
+      <input id="who" placeholder="your name" autocomplete="name">
+      <input id="token" type="password" placeholder="dashboard token">
+      <button class="primary" id="signinGo">Sign in</button>
+      <span class="msg" id="signinMsg"></span>
+    </div>
+  </div>
+
   <h2>Model activity</h2>
   <div class="card" id="acts"></div>
+
+  <h2>Changes</h2>
+  <div class="card"><pre id="audit">…</pre></div>
 
   <h2>Daemon log</h2>
   <div class="card"><pre id="log">…</pre></div>
 </main>
 
 <script>
+const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+
+let editing = null;      // issue number being edited
+let baseVersion = null;  // version the textarea was loaded from
+let canEdit = false;
 
 async function refresh() {
   let d;
   try { d = await (await fetch('/api/state')).json(); }
-  catch { document.getElementById('meta').textContent = 'daemon unreachable'; return; }
+  catch { $('meta').textContent = 'daemon unreachable'; return; }
 
   const issues = Object.values(d.world.issues);
-  document.getElementById('meta').textContent =
-    `${d.forge.toLowerCase()} · ${issues.length} issue${issues.length === 1 ? '' : 's'} · cursor ${d.world.cursor}`;
+  canEdit = !!d.who;
+  $('meta').textContent =
+    `${d.forge.toLowerCase()} · ${issues.length} issue${issues.length === 1 ? '' : 's'} · cursor ${d.world.cursor}`
+    + (d.who ? ` · signed in as ${d.who}` : '');
+  $('signin').style.display = (d.editing && !d.who) ? '' : 'none';
 
-  document.getElementById('empty').style.display = issues.length ? 'none' : 'block';
-  document.getElementById('rows').innerHTML = issues.map(i => `
-    <tr>
+  $('empty').style.display = issues.length ? 'none' : 'block';
+  $('rows').innerHTML = issues.map(i => `
+    <tr class="pick" data-issue="${i.id}" title="Edit requirements">
       <td class="num">#${i.id}</td>
       <td>${esc(i.title)}</td>
       <td><span class="badge ${i.state}">${i.state}</span></td>
@@ -96,24 +154,101 @@ async function refresh() {
       <td class="num">v${i.spec_version}</td>
       <td class="num">${i.failures || '—'}</td>
     </tr>`).join('');
+  for (const tr of document.querySelectorAll('tr.pick')) {
+    tr.onclick = () => open(Number(tr.dataset.issue), issues.find(i => i.id == tr.dataset.issue));
+  }
 
   const acts = Object.entries(d.activity || {}).filter(([, v]) => v.length);
-  document.getElementById('acts').innerHTML = acts.length
+  $('acts').innerHTML = acts.length
     ? acts.map(([id, lines]) => `
-        <div class="act">
-          <h3>#${id}</h3>
-          <ol>${lines.slice(-8).map(l => `<li>${esc(l)}</li>`).join('')}</ol>
-        </div>`).join('')
+        <div class="act"><h3>#${id}</h3>
+          <ol>${lines.slice(-8).map(l => `<li>${esc(l)}</li>`).join('')}</ol></div>`).join('')
     : '<div class="empty">Nothing running.</div>';
 
-  const log = document.getElementById('log');
-  const stuck = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
+  const log = $('log');
+  const pinned = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
   log.textContent = d.log.length ? d.log.join('\n') : 'quiet';
-  if (stuck) log.scrollTop = log.scrollHeight;
+  if (pinned) log.scrollTop = log.scrollHeight;
 }
 
-refresh();
+async function refreshAudit() {
+  try {
+    const rows = await (await fetch('/api/audit')).json();
+    $('audit').textContent = rows.length
+      ? rows.map(r => `${new Date(r.ts).toLocaleString()}  #${r.issue}  ${r.who}: ${r.note}`).join('\n')
+      : 'No requirement changes yet.';
+  } catch { /* leave whatever is there */ }
+}
+
+async function open(id, issue) {
+  const r = await fetch(`/api/spec/${id}`);
+  if (!r.ok) { alert(await r.text()); return; }
+  const { version, md } = await r.json();
+  editing = id; baseVersion = version;
+  $('editor').style.display = '';
+  $('editorTitle').textContent = `#${id} ${issue ? issue.title : ''}`;
+  $('editorVer').textContent = `v${version}`;
+  $('editorMsg').textContent = '';
+  $('md').value = md;
+  $('md').disabled = !canEdit;
+  $('save').disabled = !canEdit;
+  // Say plainly what saving will do, because for an open PR it rewinds a branch.
+  $('editorWarn').textContent = issue && issue.state === 'PrOpen'
+    ? 'Saving rewinds this PR’s branch and re-plans it. Commits lazyman did not write are never discarded — the push is refused instead.'
+    : issue && issue.state === 'Solving'
+      ? 'A solve is running. The edit is queued and applied when it finishes.'
+      : issue && issue.state === 'PlanOk'
+        ? 'This plan was approved against the current requirements. Saving invalidates that approval and asks for a new plan.'
+        : 'Saving bumps the spec version and re-plans if there is work in flight.';
+  $('editor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+$('close').onclick = () => { editing = null; $('editor').style.display = 'none'; };
+$('reload').onclick = () => editing && open(editing, null);
+
+$('save').onclick = async () => {
+  if (editing == null) return;
+  $('save').disabled = true;
+  $('editorMsg').className = 'msg';
+  $('editorMsg').textContent = 'saving…';
+  const r = await fetch(`/api/spec/${editing}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ base_version: baseVersion, md: $('md').value }),
+  });
+  if (r.status === 409) {
+    const c = await r.json();
+    $('editorMsg').className = 'msg bad';
+    $('editorMsg').textContent = c.error + ' Reload to merge your change.';
+  } else if (!r.ok) {
+    $('editorMsg').className = 'msg bad';
+    $('editorMsg').textContent = await r.text();
+  } else {
+    const { version, md } = await r.json();
+    baseVersion = version;
+    $('md').value = md;
+    $('editorVer').textContent = `v${version}`;
+    $('editorMsg').className = 'msg good';
+    $('editorMsg').textContent = 'saved — re-planning';
+    refreshAudit();
+  }
+  $('save').disabled = !canEdit;
+};
+
+$('signinGo').onclick = async () => {
+  const r = await fetch('/api/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ who: $('who').value, token: $('token').value }),
+  });
+  $('signinMsg').className = r.ok ? 'msg good' : 'msg bad';
+  $('signinMsg').textContent = r.ok ? 'signed in' : await r.text();
+  if (r.ok) { $('token').value = ''; refresh(); }
+};
+
+refresh(); refreshAudit();
 setInterval(refresh, 2000);
+setInterval(refreshAudit, 10000);
 </script>
 </body>
 </html>

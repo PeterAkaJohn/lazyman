@@ -105,6 +105,7 @@ async fn main() -> R<()> {
         git: Git::new(&workdir, &clone_url, &branch),
         model,
         tx: tx.clone(),
+        dashboard_token: env::var("LAZYMAN_DASHBOARD_TOKEN").ok().filter(|t| !t.is_empty()),
         log: Mutex::new(Vec::new()),
         seen_replies: Mutex::new(Default::default()),
         workspace: Mutex::new(()),

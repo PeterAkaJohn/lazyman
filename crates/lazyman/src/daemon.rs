@@ -29,6 +29,9 @@ pub struct Ctx {
     pub git: Git,
     pub model: Model,
     pub tx: mpsc::UnboundedSender<Event>,
+    /// Shared secret for the dashboard's write endpoints. `None` means editing is off —
+    /// see `web::may_write`, where the unconfigured default is deliberately the safe one.
+    pub dashboard_token: Option<String>,
     pub log: Mutex<Vec<String>>,
     /// Non-lazyman comment count per issue, last time we looked.
     ///
@@ -148,6 +151,12 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
             let body = pr_body(&ctx, issue);
             match ctx.forge.open_pr(&head, &base, &title, &body).await {
                 Ok(pr) => {
+                    // Always refresh the body, because `open_pr` returns an existing PR
+                    // unchanged. After a re-plan the criteria have moved, and a reviewer
+                    // reading the old ones is worse than one reading none.
+                    if let Err(err) = ctx.forge.update_pr(pr, &body).await {
+                        ctx.say(format!("#{issue} PR #{pr} body not updated: {err}")).await;
+                    }
                     ctx.say(format!("#{issue} -> PR #{pr}")).await;
                     let _ = ctx.tx.send(Event::PrOpened { issue, pr });
                 }
