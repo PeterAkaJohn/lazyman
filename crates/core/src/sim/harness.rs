@@ -119,7 +119,7 @@ impl Sim {
                 }
             }
 
-            Effect::Solve(id) => {
+            Effect::Solve { issue: id, .. } => {
                 if rng.chance(P_OP_FAIL) {
                     Some(Event::OpFailed { issue: id, what: "solve".into() })
                 } else if rng.chance(P_SOLVE_EMPTY) {

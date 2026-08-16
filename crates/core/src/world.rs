@@ -128,7 +128,10 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Effect {
     Triage(IssueId),
-    Solve(IssueId),
+    /// `expect_head` is the commit lazyman last wrote on this branch, and the shell
+    /// force-pushes only against it (I5). Carried on the effect rather than looked up
+    /// by the shell, so the decision stays in the core.
+    Solve { issue: IssueId, expect_head: Option<Sha> },
     Verify(IssueId),
     PostComment { issue: IssueId, body: String, idem: String },
     OpenPr { issue: IssueId, head: String, base: String, title: String },
@@ -139,8 +142,9 @@ pub enum Effect {
 impl Effect {
     pub fn issue(&self) -> IssueId {
         match self {
-            Effect::Triage(i) | Effect::Solve(i) | Effect::Verify(i) => *i,
-            Effect::PostComment { issue, .. }
+            Effect::Triage(i) | Effect::Verify(i) => *i,
+            Effect::Solve { issue, .. }
+            | Effect::PostComment { issue, .. }
             | Effect::OpenPr { issue, .. }
             | Effect::Push { issue, .. } => *issue,
             Effect::Persist => 0,
@@ -202,7 +206,7 @@ impl World {
         assert!(iss.state.is_inflight(), "drive() on a settled issue {id}");
         vec![match iss.state {
             State::Triaging => Effect::Triage(id),
-            State::Solving => Effect::Solve(id),
+            State::Solving => Effect::Solve { issue: id, expect_head: iss.head.clone() },
             State::Verifying => {
                 // I2 in the making: verification precedes the PR, never follows it.
                 if iss.verify_passed {

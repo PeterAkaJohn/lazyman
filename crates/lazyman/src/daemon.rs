@@ -16,6 +16,10 @@ use crate::model::Model;
 use crate::store::Store;
 
 const TRIAGE_PROMPT: &str = include_str!("../prompts/triage.md");
+const SOLVE_PROMPT: &str = include_str!("../prompts/solve.md");
+
+/// A single verify command that has not finished by now is not going to.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 pub struct Ctx {
     pub world: Mutex<World>,
@@ -129,7 +133,7 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
         }
 
         Effect::OpenPr { issue, head, base, title } => {
-            let body = format!("Closes #{issue}\n\nOpened by lazyman.");
+            let body = pr_body(&ctx, issue);
             match ctx.forge.open_pr(&head, &base, &title, &body).await {
                 Ok(pr) => {
                     ctx.say(format!("#{issue} -> PR #{pr}")).await;
@@ -142,16 +146,219 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
             }
         }
 
-        // Phase 2. Reachable now that triage can return EASY, so it reports honestly
-        // rather than stalling: three of these quarantine the issue and it shows up red
-        // on the dashboard instead of sitting in Solving forever.
-        Effect::Solve(id) | Effect::Verify(id) => {
-            let _ = ctx.tx.send(Event::OpFailed { issue: id, what: "solve/verify lands in phase 2".into() });
+        Effect::Solve { issue: id, expect_head } => {
+            ctx.say(format!("#{id} solve starting")).await;
+            ctx.activity.lock().unwrap().insert(id, Vec::new());
+            match solve(&ctx, id, expect_head.as_deref()).await {
+                Ok(head) => {
+                    match &head {
+                        Some(sha) => ctx.say(format!("#{id} solved -> {}", &sha[..8.min(sha.len())])).await,
+                        None => ctx.say(format!("#{id} solve produced no change")).await,
+                    }
+                    let _ = ctx.tx.send(Event::SolveDone { issue: id, head });
+                }
+                Err(err) => {
+                    ctx.say(format!("#{id} solve failed: {err}")).await;
+                    let _ = ctx.tx.send(Event::OpFailed { issue: id, what: err.to_string() });
+                }
+            }
         }
-        Effect::Push { issue, .. } => {
-            let _ = ctx.tx.send(Event::OpFailed { issue, what: "push lands in phase 2".into() });
+
+        Effect::Verify(id) => {
+            ctx.say(format!("#{id} verifying")).await;
+            match verify(&ctx, id).await {
+                Ok((passed, output)) => {
+                    ctx.say(format!("#{id} verify {}", if passed { "passed" } else { "FAILED" })).await;
+                    let _ = ctx.tx.send(Event::VerifyDone { issue: id, passed, output });
+                }
+                Err(err) => {
+                    ctx.say(format!("#{id} verify errored: {err}")).await;
+                    let _ = ctx.tx.send(Event::OpFailed { issue: id, what: err.to_string() });
+                }
+            }
+        }
+
+        // Rewind an open PR's branch before re-planning it.
+        Effect::Push { issue, branch, expect_head } => {
+            let _hold = ctx.workspace.lock().await;
+            let r = async {
+                ctx.git.refresh().await?;
+                ctx.git.checkout_branch(&branch).await?;
+                ctx.git.push(&branch, expect_head.as_deref()).await
+            }
+            .await;
+            if let Err(err) = r {
+                ctx.say(format!("#{issue} push refused: {err}")).await;
+                let _ = ctx.tx.send(Event::OpFailed { issue, what: err.to_string() });
+            }
         }
     }
+}
+
+/// Branch, let the model make the change, commit, push. Returns the new commit, or
+/// `None` if the model changed nothing — an empty diff is a failed solve, not an empty PR.
+async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<Option<String>> {
+    let _hold = ctx.workspace.lock().await;
+    ctx.git.refresh().await?;
+
+    let spec_md = ctx
+        .store
+        .get(&format!("spec:{id}"))?
+        .ok_or("no spec on file — triage has to run before solve")?;
+
+    let branch = format!("lazyman/{id}");
+    ctx.git.checkout_branch(&branch).await?;
+
+    // The spec goes into the branch so it lands in the PR diff, where a reviewer can
+    // check the code against the contract it was written to.
+    let dir = ctx.git.dir().join(".lazyman");
+    tokio::fs::create_dir_all(&dir).await?;
+    tokio::fs::write(dir.join(format!("{id}.md")), &spec_md).await?;
+
+    let issue = ctx.forge.issue(id).await?;
+    let prompt = SOLVE_PROMPT
+        .replace("{SPEC}", &spec_md)
+        .replace("{NUMBER}", &id.to_string())
+        .replace("{TITLE}", &issue.title)
+        .replace("{BODY}", issue.body.as_deref().unwrap_or("(no description given)"))
+        .replace("{COMMENTS}", &client_thread(ctx, id).await?);
+
+    let ctx2 = ctx.clone();
+    let mut note = move |line: String| ctx2.note(id, line);
+    let session = ctx.model.run(ctx.git.dir(), &format!("solve-{id}"), &prompt, &mut note).await?;
+    if !session.ok {
+        return Err(format!("model session ended in error after {} turns", session.turns).into());
+    }
+
+    if !ctx.git.is_dirty().await? {
+        return Ok(None);
+    }
+    let sha = ctx.git.commit_all(&format!("#{id}: {}", issue.title)).await?;
+    ctx.git.push(&branch, expect_head).await?;
+
+    // The PR is opened later, by a separate effect, so the body has to outlive this step.
+    ctx.store.put(&format!("pr:{id}"), session.text.trim())?;
+    Ok(Some(sha))
+}
+
+/// Run the spec's `## Verify` commands against what was actually pushed.
+///
+/// I2 lives on the other side of this: a false here means no pull request is opened at
+/// all, so this is the only thing standing between a broken change and a review queue.
+async fn verify(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String)> {
+    let _hold = ctx.workspace.lock().await;
+
+    let spec_md = ctx.store.get(&format!("spec:{id}"))?.ok_or("no spec on file")?;
+    let spec = Spec::parse(&spec_md);
+
+    // Not the working tree: after a restart, what is checked out and what was pushed
+    // are not the same thing, and only the pushed commit is what a reviewer would see.
+    ctx.git.checkout_remote(&format!("lazyman/{id}")).await?;
+
+    if spec.verify.is_empty() {
+        // A spec with nothing runnable can still be legitimate — a docs change has no
+        // test. It passes only if a human has steps to follow, and the PR says loudly
+        // that nothing was checked automatically.
+        return Ok(if spec.manual.is_empty() {
+            (false, "The spec has no Verify commands and no manual steps, so there is no \
+                     way to show this works. Add one before this can be opened.".into())
+        } else {
+            (true, "NOT AUTOMATICALLY VERIFIED — the spec has no runnable checks. \
+                    Follow the manual steps before merging.".into())
+        });
+    }
+
+    let mut log = String::new();
+    for cmd in &spec.verify {
+        ctx.note(id, format!("verify: {cmd}"));
+        let (ok, out) = run_check(ctx.git.dir(), cmd).await;
+        log.push_str(&format!("$ {cmd}\n{out}\n"));
+        if !ok {
+            return Ok((false, tail(&log, 4000)));
+        }
+    }
+    Ok((true, tail(&log, 2000)))
+}
+
+/// Run one spec command in the clone.
+///
+/// ponytail: this executes shell commands written by the model. Acceptable only because
+/// of where it runs — a disposable container, on a throwaway clone — and because the
+/// commands land in the PR diff for a human to read. Do not run this outside a sandbox.
+async fn run_check(dir: &std::path::Path, command: &str) -> (bool, String) {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(dir)
+        // Dropping the future on timeout must actually kill the child, or a hung test
+        // leaks a process into the container for the lifetime of the daemon.
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    match tokio::time::timeout(CHECK_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            (out.status.success(), text)
+        }
+        Ok(Err(e)) => (false, format!("could not run: {e}")),
+        Err(_) => (false, format!("timed out after {}s", CHECK_TIMEOUT.as_secs())),
+    }
+}
+
+fn tail(s: &str, n: usize) -> String {
+    match s.char_indices().nth_back(n) {
+        Some((i, _)) => format!("…\n{}", &s[i..]),
+        None => s.to_string(),
+    }
+}
+
+/// What the reviewer sees. The model's own notes, then the contract it was held to.
+///
+/// The criteria are repeated here as unticked boxes on purpose: the spec in the diff is
+/// what triage agreed, and this is where a human signs it off. Phase 3 makes the boxes
+/// a required check.
+fn pr_body(ctx: &Arc<Ctx>, issue: u64) -> String {
+    let notes = ctx
+        .store
+        .get(&format!("pr:{issue}"))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "_(no notes recorded)_".into());
+
+    let mut body = format!("{notes}\n\n---\n\nCloses #{issue}\n");
+
+    if let Ok(Some(md)) = ctx.store.get(&format!("spec:{issue}")) {
+        let spec = Spec::parse(&md);
+        if !spec.criteria.is_empty() {
+            body.push_str("\n### Done when\n\n");
+            for (_, text) in &spec.criteria {
+                // Always unticked: verification proved the commands pass, not that a
+                // human agrees the criterion is met.
+                body.push_str(&format!("- [ ] {text}\n"));
+            }
+        }
+        if !spec.manual.is_empty() {
+            body.push_str("\n### Check by hand\n\n");
+            for (i, m) in spec.manual.iter().enumerate() {
+                body.push_str(&format!("{}. {m}\n", i + 1));
+            }
+        }
+    }
+    body.push_str(&format!("\nSpec: `.lazyman/{issue}.md` in this diff. Opened by lazyman, which never merges.\n"));
+    body
+}
+
+/// Comments on the issue that are not lazyman's own.
+async fn client_thread(ctx: &Arc<Ctx>, id: u64) -> R<String> {
+    let comments = ctx.forge.comments(id).await?;
+    let thread: Vec<String> = comments
+        .iter()
+        .filter(|c| !c.body.contains("<!-- lazyman:idem:"))
+        .map(|c| c.body.clone())
+        .collect();
+    Ok(if thread.is_empty() { "(none)".into() } else { thread.join("\n\n---\n\n") })
 }
 
 /// Read the repo, judge the issue, and produce the comment to post.
@@ -165,21 +372,11 @@ pub async fn triage(ctx: &Arc<Ctx>, id: u64) -> R<(lazyman_core::Verdict, String
     ctx.git.refresh().await?;
 
     let issue = ctx.forge.issue(id).await?;
-    let comments = ctx.forge.comments(id).await?;
-    let thread: Vec<String> = comments
-        .iter()
-        .filter(|c| !c.body.contains("<!-- lazyman:idem:"))
-        .map(|c| c.body.clone())
-        .collect();
-
     let prompt = TRIAGE_PROMPT
         .replace("{NUMBER}", &id.to_string())
         .replace("{TITLE}", &issue.title)
         .replace("{BODY}", issue.body.as_deref().unwrap_or("(no description given)"))
-        .replace(
-            "{COMMENTS}",
-            if thread.is_empty() { "(none)".into() } else { thread.join("\n\n---\n\n") }.as_str(),
-        );
+        .replace("{COMMENTS}", &client_thread(ctx, id).await?);
 
     let ctx2 = ctx.clone();
     let mut note = move |line: String| ctx2.note(id, line);
@@ -198,6 +395,8 @@ pub async fn triage(ctx: &Arc<Ctx>, id: u64) -> R<(lazyman_core::Verdict, String
         .map_err(|e| format!("triage wrote no spec at .lazyman/{id}.md: {e}"))?;
     let spec = Spec::parse(&raw);
     let verdict = spec.verdict.ok_or("spec has no parseable VERDICT line")?;
+    // Solve needs this, and the next `refresh()` will `git clean` it out of the clone.
+    ctx.store.put(&format!("spec:{id}"), &raw)?;
 
     let message = session.text.trim();
     if message.is_empty() {

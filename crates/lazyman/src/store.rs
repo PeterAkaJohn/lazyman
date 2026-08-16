@@ -22,7 +22,8 @@ impl Store {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
-             CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
         )?;
         Ok(Store { conn: Mutex::new(conn) })
     }
@@ -39,6 +40,34 @@ impl Store {
             .unwrap()
             .execute("INSERT OR REPLACE INTO state (id, json) VALUES (1, ?1)", [json])?;
         Ok(())
+    }
+
+    /// Text produced by one step that a later step needs: `spec:{n}` from triage,
+    /// `pr:{n}` from solve.
+    ///
+    /// The spec cannot simply stay in the clone between steps: every `refresh()` does a
+    /// `git clean -qfdx`, which is deliberate — triage must judge the repo as it is, not
+    /// as the last session left it — and that wipes `.lazyman/`. So it is bookkeeping
+    /// here, and becomes a reviewable artifact when solve commits it to the branch.
+    ///
+    /// One kv table rather than one table per kind: the schema stops changing every time
+    /// a step needs to hand something forward.
+    pub fn put(&self, key: &str, value: &str) -> R<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO kv (k, v) VALUES (?1, ?2)",
+            rusqlite::params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get(&self, key: &str) -> R<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut q = conn.prepare("SELECT v FROM kv WHERE k = ?1")?;
+        let mut rows = q.query(rusqlite::params![key])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn load(&self) -> R<Option<World>> {

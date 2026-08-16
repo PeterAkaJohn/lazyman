@@ -9,6 +9,11 @@ use tokio::process::Command;
 
 use crate::R;
 
+/// Commits lazyman makes are attributed to this identity, and `push` uses it to tell
+/// its own work from a developer's. See I5.
+pub const AUTHOR_NAME: &str = "lazyman";
+pub const AUTHOR_EMAIL: &str = "lazyman@invalid";
+
 pub struct Git {
     dir: PathBuf,
     url: String,
@@ -62,6 +67,112 @@ impl Git {
         // -dx also removes ignored files: a stale target/ dir would let the model read
         // build artifacts from a different revision.
         self.run(&["clean", "-qfdx"], Some(&self.dir)).await?;
+        Ok(())
+    }
+
+    /// Start (or restart) the issue's branch from the base branch.
+    pub async fn checkout_branch(&self, branch: &str) -> R<()> {
+        let from = format!("origin/{}", self.base);
+        self.run(&["checkout", "--quiet", "-B", branch, &from], Some(&self.dir)).await?;
+        Ok(())
+    }
+
+    /// Check out exactly what is on the remote branch.
+    ///
+    /// Verification must run against what was pushed, not against whatever the working
+    /// tree happens to hold — after a restart those are not the same thing.
+    pub async fn checkout_remote(&self, branch: &str) -> R<()> {
+        self.run(&["fetch", "--quiet", "origin"], Some(&self.dir)).await?;
+        let remote = format!("origin/{branch}");
+        self.run(&["checkout", "--quiet", "-B", branch, &remote], Some(&self.dir)).await?;
+        self.run(&["reset", "--quiet", "--hard", &remote], Some(&self.dir)).await?;
+        self.run(&["clean", "-qfd"], Some(&self.dir)).await?;
+        Ok(())
+    }
+
+    pub async fn head(&self) -> R<String> {
+        self.run(&["rev-parse", "HEAD"], Some(&self.dir)).await
+    }
+
+    /// Anything to commit? An empty diff means the model made no change, which is a
+    /// failed solve rather than an empty PR.
+    pub async fn is_dirty(&self) -> R<bool> {
+        Ok(!self.run(&["status", "--porcelain"], Some(&self.dir)).await?.is_empty())
+    }
+
+    pub async fn commit_all(&self, message: &str) -> R<String> {
+        self.run(&["add", "-A"], Some(&self.dir)).await?;
+        self.run(
+            &[
+                "-c", &format!("user.name={AUTHOR_NAME}"),
+                "-c", &format!("user.email={AUTHOR_EMAIL}"),
+                "commit", "--quiet", "-m", message,
+            ],
+            Some(&self.dir),
+        )
+        .await?;
+        self.head().await
+    }
+
+    /// The remote branch tip, or None if the branch does not exist there.
+    pub async fn remote_head(&self, branch: &str) -> R<Option<String>> {
+        let out = self
+            .run(&["ls-remote", "origin", &format!("refs/heads/{branch}")], Some(&self.dir))
+            .await?;
+        Ok(out.split_whitespace().next().map(str::to_string))
+    }
+
+    async fn author_email(&self, sha: &str) -> R<String> {
+        // Fetch the object first: ls-remote gave us a sha we may not have locally.
+        self.run(&["fetch", "--quiet", "origin"], Some(&self.dir)).await?;
+        self.run(&["log", "-1", "--format=%ae", sha], Some(&self.dir)).await
+    }
+
+    /// Publish the branch. **This is where I5 lives.**
+    ///
+    /// A developer who pushes their own work to lazyman's branch must never have it
+    /// discarded. `--force-with-lease` is git's own primitive for exactly that: the push
+    /// is refused unless the remote is still where we think it is, atomically, with no
+    /// check-then-push race.
+    pub async fn push(&self, branch: &str, expect_head: Option<&str>) -> R<()> {
+        let remote = self.remote_head(branch).await?;
+        let refspec = format!("{branch}:refs/heads/{branch}");
+
+        match (remote.as_deref(), expect_head) {
+            // Fresh branch. Nothing can be discarded.
+            (None, _) => {
+                self.run(&["push", "--quiet", "origin", &refspec], Some(&self.dir)).await?;
+            }
+
+            // Normal re-plan: the remote is exactly the commit we last wrote.
+            (Some(r), Some(e)) if r == e => {
+                let lease = format!("--force-with-lease=refs/heads/{branch}:{e}");
+                self.run(&["push", "--quiet", &lease, "origin", &refspec], Some(&self.dir)).await?;
+            }
+
+            // We pushed, then died before recording the sha, so the core still thinks
+            // there is no branch. Adopt it only if the tip is our own commit — otherwise
+            // this is somebody else's work and I5 says stop.
+            (Some(r), None) => {
+                if self.author_email(r).await? != AUTHOR_EMAIL {
+                    return Err(format!(
+                        "I5: branch {branch} exists at {r} with a commit lazyman did not write"
+                    )
+                    .into());
+                }
+                let lease = format!("--force-with-lease=refs/heads/{branch}:{r}");
+                self.run(&["push", "--quiet", &lease, "origin", &refspec], Some(&self.dir)).await?;
+            }
+
+            // The remote moved out from under us: a developer pushed. Refuse, loudly.
+            (Some(r), Some(e)) => {
+                return Err(format!(
+                    "I5: branch {branch} is at {r}, lazyman last wrote {e} — refusing to \
+                     discard commits it did not write"
+                )
+                .into());
+            }
+        }
         Ok(())
     }
 }
