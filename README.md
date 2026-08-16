@@ -4,7 +4,7 @@ A daemon that watches a repo's issues, decides which ones actually need a develo
 does the ones that don't, and refuses to let the ones that do start until someone has
 thought them through.
 
-**Status: phase 4 shipped.** The EASY path runs unattended, end to end: Claude reads
+**Status: all five phases shipped.** The EASY path runs unattended, end to end: Claude reads
 the repo, classifies the issue, writes a spec, makes the change, runs the spec's own
 checks, and opens a pull request — but only if those checks pass. Unclear issues get
 questions instead; hard ones get parked for a plan.
@@ -123,6 +123,20 @@ with who made it.
 Editing is **off** until `LAZYMAN_DASHBOARD_TOKEN` is set. The token authenticates access,
 not identity — the name is self-declared, for attribution. Real identity is needed before
 a client ever logs in.
+
+## Arguing with it
+
+```sh
+lazyman chat 43 "use the existing helper in db.rs, don't add a new one"
+```
+
+A thin client against a running daemon — a URL and a token, nothing else — that follows
+the same activity feed the dashboard shows. Feedback is stored and replayed into every
+future solve, so you never have to make the same point twice, and it outranks the spec.
+
+`chat` on a quarantined issue releases it. That is the only way out, and it is
+deliberately manual: the failure counter exists to stop one poisoned issue crash-looping
+the daemon, so nothing automatic may undo it.
 
 ## Calibration
 

@@ -648,6 +648,49 @@ approach, or proposes their own. Claude revises and pushes.
 Last by dependency, first by adoption: this is what makes the tool feel like a colleague
 instead of a policeman. Don't let it slip.
 
+**Status: shipped, verified live.**
+
+```
+$ lazyman chat 10 "don't fold this into the watching line — when a deploy
+  misbehaves we want the whole resolved config, not just the interval"
+```
+
+The next commit did exactly that. A later message never repeated the request and the
+change still honoured it, because **feedback is stored and replayed into every future
+solve, not resumed as a Claude session**. Sessions live in the container's config dir and
+expire; stored feedback survives a restart and means a developer never has to make the
+same point twice. It also outranks the spec in the prompt — they took the time to push
+back. This is a deliberate deviation from the plan's "resume the stored session": same
+outcome, fewer moving parts, and durable.
+
+**`chat` on a quarantined issue releases it.** That closes the gap flagged in phase 1.
+Quarantine is otherwise permanent by design — the counter exists to stop a poisoned issue
+crash-looping the daemon — so the escape is deliberately manual and only a human can
+trigger it.
+
+### The bug phase 5 found, and what it says about invariants
+
+`chat` triggered a second solve and the daemon went **solve → PR with no verify step**.
+`verify_passed` was still `true` from the first solve, so a new, unverified commit was
+pushed into an open pull request.
+
+Every invariant held. I2 asked "did verification pass?" — a boolean — when the question
+is "did *this commit* pass". `verified_head` now holds a sha, cleared by any new commit,
+and I2 asserts an open PR holds exactly the commit that passed. The bug class is
+unrepresentable rather than merely tested for.
+
+The stronger invariant immediately caught a second bug the boolean had hidden: a stale
+`PrOpened`, redelivered after a re-solve, moved an issue to `PrOpen` while the branch held
+a new unverified commit (seed 52, now in the corpus). And it exposed a third: renaming the
+field meant existing snapshots had no verified commit, so `recover` — which runs
+`check_invariants` — would panic at startup, restart, and panic again. **A bricked
+deployment caused by a field rename.** Rule 3 said new persisted fields need
+`#[serde(default)]`; this is the other half — a default is not enough when an invariant
+depends on the field. `recover` now repairs before it asserts.
+
+One lesson, three times over: an invariant phrased as a boolean tests the flag, not the
+fact. Phrase it as the thing that must be true.
+
 ---
 
 ## Sharp edges
