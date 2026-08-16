@@ -30,6 +30,10 @@ pub enum State {
     AwaitingClient,
     AwaitingPlan,
     Grading,
+    /// The plan passed. lazyman does NOT implement HARD issues — a developer does.
+    /// This state means "a human may now start", and the CI check enforces the criteria
+    /// when their PR arrives.
+    PlanOk,
     Solving,
     Verifying,
     PrOpen,
@@ -55,7 +59,11 @@ impl State {
             Triaging => matches!(next, AwaitingClient | AwaitingPlan | Solving | Triaging),
             AwaitingClient => next == Triaging,
             AwaitingPlan => next == Grading,
-            Grading => matches!(next, AwaitingPlan | Solving),
+            // Never Solving: approving a plan unblocks a developer, it does not hand
+            // the work to the machine. HARD means a person does it.
+            Grading => matches!(next, AwaitingPlan | PlanOk),
+            // A requirements edit invalidates an approved plan.
+            PlanOk => next == AwaitingPlan,
             Solving => matches!(next, Verifying | VerifyFailed | Solving),
             // Verifying -> Solving: a requirements edit landed mid-verification, so the
             // work has to be redone against the new spec.
@@ -102,6 +110,11 @@ pub struct Issue {
     /// body cannot tell those apart; a round counter can.
     #[serde(default)]
     pub triage_round: u32,
+    /// Bumped each time a developer submits a plan, for the same reason as
+    /// `triage_round`: a re-grade of the same plan must not comment twice, but a genuine
+    /// second attempt must get its own feedback.
+    #[serde(default)]
+    pub plan_round: u32,
 }
 
 impl Issue {
@@ -115,6 +128,9 @@ pub enum Event {
     Tick(u64),
     IssueSeen { id: IssueId, title: String },
     ClientReplied(IssueId),
+    /// A developer answered a HARD issue with their approach.
+    PlanSubmitted(IssueId),
+    GradeDone { issue: IssueId, passed: bool, message: String },
     TriageDone { issue: IssueId, verdict: Verdict, message: String },
     SolveDone { issue: IssueId, head: Option<Sha> },
     VerifyDone { issue: IssueId, passed: bool, output: String },
@@ -133,6 +149,8 @@ pub enum Effect {
     /// by the shell, so the decision stays in the core.
     Solve { issue: IssueId, expect_head: Option<Sha> },
     Verify(IssueId),
+    /// Judge a developer's plan against the code. Never writes anything.
+    Grade(IssueId),
     PostComment { issue: IssueId, body: String, idem: String },
     OpenPr { issue: IssueId, head: String, base: String, title: String },
     Push { issue: IssueId, branch: String, expect_head: Option<Sha> },
@@ -142,7 +160,7 @@ pub enum Effect {
 impl Effect {
     pub fn issue(&self) -> IssueId {
         match self {
-            Effect::Triage(i) | Effect::Verify(i) => *i,
+            Effect::Triage(i) | Effect::Verify(i) | Effect::Grade(i) => *i,
             Effect::Solve { issue, .. }
             | Effect::PostComment { issue, .. }
             | Effect::OpenPr { issue, .. }
@@ -220,7 +238,7 @@ impl World {
                     Effect::Verify(id)
                 }
             }
-            State::Grading => Effect::Triage(id), // phase 3 replaces this
+            State::Grading => Effect::Grade(id),
             _ => unreachable!("drive() reached a non-inflight state"),
         }]
     }
@@ -246,15 +264,21 @@ impl World {
     }
 
     /// Keyed on what *changed*, not on what was said. See `Issue::triage_round`.
+    ///
+    /// The kind is carried in the key so the marker on the forge reads
+    /// `<!-- lazyman:plan-approved:… -->`. That makes comments self-describing, which is
+    /// what lets `lazyman check` decide from CI whether a plan was approved without
+    /// reaching into the daemon's database.
     fn comment(&self, id: IssueId, kind: &str, body: String) -> Effect {
         let iss = &self.issues[&id];
-        let idem = stable_hash(&[
+        let hash = stable_hash(&[
             kind,
             &id.to_string(),
             &iss.triage_round.to_string(),
+            &iss.plan_round.to_string(),
             &iss.spec_version.to_string(),
         ]);
-        Effect::PostComment { issue: id, body, idem }
+        Effect::PostComment { issue: id, body, idem: format!("{kind}:{hash}") }
     }
 
     /// The state machine. Pure: no clock, no randomness, no I/O.
@@ -317,6 +341,7 @@ impl World {
                         failures: 0,
                         inflight_since: self.now_ms,
                         triage_round: 0,
+                        plan_round: 0,
                     },
                 );
                 self.set_state(id, State::Triaging);
@@ -359,6 +384,31 @@ impl World {
                 let mut out = self.drive(id);
                 out.push(Effect::Persist);
                 out
+            }
+
+            Event::PlanSubmitted(id) => {
+                if self.issues.get(&id).map(|i| i.state) != Some(State::AwaitingPlan) {
+                    return Vec::new();
+                }
+                self.issues.get_mut(&id).unwrap().plan_round += 1;
+                self.set_state(id, State::Grading);
+                let mut out = self.drive(id);
+                out.push(Effect::Persist);
+                out
+            }
+
+            Event::GradeDone { issue: id, passed, message } => {
+                if !self.alive(id, State::Grading) {
+                    return Vec::new();
+                }
+                if passed {
+                    self.set_state(id, State::PlanOk);
+                    vec![self.comment(id, "plan-approved", message), Effect::Persist]
+                } else {
+                    sometimes!("plan graded REVISE");
+                    self.set_state(id, State::AwaitingPlan);
+                    vec![self.comment(id, "plan-revise", message), Effect::Persist]
+                }
             }
 
             Event::SolveDone { issue: id, head } => {
@@ -463,6 +513,20 @@ impl World {
                         out.extend(self.drive(id));
                         out.push(Effect::Persist);
                         out
+                    }
+                    // The plan was approved against requirements that have now changed,
+                    // so the approval no longer means anything.
+                    State::PlanOk => {
+                        self.set_state(id, State::AwaitingPlan);
+                        vec![
+                            self.comment(
+                                id,
+                                "plan-stale",
+                                "The requirements changed after this plan was approved.                                  Reply with an updated plan before starting."
+                                    .into(),
+                            ),
+                            Effect::Persist,
+                        ]
                     }
                     // The edit landed mid-verification or after a failure: redo the work.
                     State::Verifying | State::VerifyFailed => {

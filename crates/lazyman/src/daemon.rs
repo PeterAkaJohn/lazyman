@@ -17,6 +17,7 @@ use crate::store::Store;
 
 const TRIAGE_PROMPT: &str = include_str!("../prompts/triage.md");
 const SOLVE_PROMPT: &str = include_str!("../prompts/solve.md");
+const GRADE_PROMPT: &str = include_str!("../prompts/grade.md");
 
 /// A single verify command that has not finished by now is not going to.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -166,6 +167,25 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
             }
         }
 
+        Effect::Grade(id) => {
+            ctx.say(format!("#{id} grading plan")).await;
+            ctx.activity.lock().unwrap().insert(id, Vec::new());
+            match grade(&ctx, id).await {
+                Ok((passed, message, cost)) => {
+                    ctx.say(format!(
+                        "#{id} plan {}  (${cost:.2})",
+                        if passed { "APPROVED" } else { "needs revision" }
+                    ))
+                    .await;
+                    let _ = ctx.tx.send(Event::GradeDone { issue: id, passed, message });
+                }
+                Err(err) => {
+                    ctx.say(format!("#{id} grading failed: {err}")).await;
+                    let _ = ctx.tx.send(Event::OpFailed { issue: id, what: err.to_string() });
+                }
+            }
+        }
+
         Effect::Verify(id) => {
             ctx.say(format!("#{id} verifying")).await;
             match verify(&ctx, id).await {
@@ -241,6 +261,47 @@ async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<(Option<
     // The PR is opened later, by a separate effect, so the body has to outlive this step.
     ctx.store.put(&format!("pr:{id}"), session.text.trim())?;
     Ok((Some(sha), session.cost_usd))
+}
+
+/// Judge a developer's plan against the code. Reads only — this never writes anything,
+/// and an approved plan does **not** hand the work to the machine (I12). HARD issues
+/// belong to a person; lazyman's job here is the gate, not the work.
+async fn grade(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String, f64)> {
+    let _hold = ctx.workspace.lock().await;
+    ctx.git.refresh().await?;
+
+    let spec_md = ctx.store.get(&format!("spec:{id}"))?.ok_or("no spec on file")?;
+    let issue = ctx.forge.issue(id).await?;
+    let plan = client_thread(ctx, id).await?;
+
+    let prompt = GRADE_PROMPT
+        .replace("{SPEC}", &spec_md)
+        .replace("{NUMBER}", &id.to_string())
+        .replace("{TITLE}", &issue.title)
+        .replace("{BODY}", issue.body.as_deref().unwrap_or("(no description given)"))
+        .replace("{PLAN}", &plan);
+
+    let ctx2 = ctx.clone();
+    let mut note = move |line: String| ctx2.note(id, line);
+    let session = ctx.model.run(ctx.git.dir(), &format!("grade-{id}"), &prompt, &mut note).await?;
+    if !session.ok {
+        return Err(format!("model session ended in error after {} turns", session.turns).into());
+    }
+
+    // A verdict line, not a spec file: grading produces a judgement, not an artifact,
+    // so there is nothing to keep and nothing for the two to disagree about.
+    let text = session.text.trim();
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let passed = match first.trim().to_ascii_uppercase().as_str() {
+        "VERDICT: PASS" => true,
+        "VERDICT: REVISE" => false,
+        other => return Err(format!("grader did not open with a verdict line, got {other:?}").into()),
+    };
+    let message = rest.trim();
+    if message.is_empty() {
+        return Err("grader produced a verdict but no message for the developer".into());
+    }
+    Ok((passed, message.to_string(), session.cost_usd))
 }
 
 /// Run the spec's `## Verify` commands against what was actually pushed.
@@ -358,7 +419,7 @@ async fn client_thread(ctx: &Arc<Ctx>, id: u64) -> R<String> {
     let comments = ctx.forge.comments(id).await?;
     let thread: Vec<String> = comments
         .iter()
-        .filter(|c| !c.body.contains("<!-- lazyman:idem:"))
+        .filter(|c| !c.body.contains("<!-- lazyman:"))
         .map(|c| c.body.clone())
         .collect();
     Ok(if thread.is_empty() { "(none)".into() } else { thread.join("\n\n---\n\n") })
@@ -421,34 +482,42 @@ pub async fn poll_loop(ctx: Arc<Ctx>, every: Duration) {
             }
             Err(err) => ctx.say(format!("poll failed: {err}")).await,
         }
-        check_client_replies(&ctx).await;
+        check_replies(&ctx).await;
         tokio::time::sleep(every).await;
     }
 }
 
-/// An issue parked on UNCLEAR is waiting for a human. Any comment that is not one of
-/// ours counts as the answer and sends it back through triage.
-async fn check_client_replies(ctx: &Arc<Ctx>) {
-    let waiting: Vec<u64> = ctx
+/// An issue parked on UNCLEAR is waiting for the client; one parked on HARD is waiting
+/// for a developer's plan. Either way a comment that is not ours is the answer.
+async fn check_replies(ctx: &Arc<Ctx>) {
+    let waiting: Vec<(u64, State)> = ctx
         .world
         .lock()
         .await
         .issues
         .values()
-        .filter(|i| i.state == State::AwaitingClient)
-        .map(|i| i.id)
+        .filter(|i| matches!(i.state, State::AwaitingClient | State::AwaitingPlan))
+        .map(|i| (i.id, i.state))
         .collect();
 
-    for id in waiting {
+    for (id, state) in waiting {
         match ctx.forge.comments(id).await {
             Ok(cs) => {
-                let theirs = cs.iter().filter(|c| !c.body.contains("<!-- lazyman:idem:")).count();
+                let theirs = cs.iter().filter(|c| !c.body.contains("<!-- lazyman:")).count();
                 let mut seen = ctx.seen_replies.lock().await;
                 if theirs > *seen.get(&id).unwrap_or(&0) {
                     seen.insert(id, theirs);
                     drop(seen);
-                    ctx.say(format!("#{id} client replied")).await;
-                    let _ = ctx.tx.send(Event::ClientReplied(id));
+                    let _ = ctx.tx.send(match state {
+                        State::AwaitingPlan => {
+                            ctx.say(format!("#{id} plan submitted")).await;
+                            Event::PlanSubmitted(id)
+                        }
+                        _ => {
+                            ctx.say(format!("#{id} client replied")).await;
+                            Event::ClientReplied(id)
+                        }
+                    });
                 }
             }
             Err(err) => ctx.say(format!("#{id} comment fetch failed: {err}")).await,

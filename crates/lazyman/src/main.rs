@@ -37,6 +37,18 @@ fn env_or(key: &str, default: &str) -> String {
 
 #[tokio::main]
 async fn main() -> R<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    // `check` runs in CI, where none of the daemon's configuration exists. Dispatch it
+    // before any of that is required.
+    if args.first().map(String::as_str) == Some("check") {
+        let issue = args
+            .get(1)
+            .and_then(|s| s.trim_start_matches('#').parse().ok())
+            .ok_or("usage: lazyman check <issue-number>")?;
+        return check(issue).await;
+    }
+
     let kind = match env_or("LAZYMAN_FORGE", "gitea").to_ascii_lowercase().as_str() {
         "github" => Kind::GitHub,
         "gitea" => Kind::Gitea,
@@ -95,7 +107,6 @@ async fn main() -> R<()> {
         activity: std::sync::Mutex::new(Default::default()),
     });
 
-    let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("calibrate") {
         let n = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30);
         return calibrate(ctx, n).await;
@@ -166,6 +177,81 @@ async fn calibrate(ctx: Arc<Ctx>, n: usize) -> R<()> {
     Ok(())
 }
 
+/// The gate, with teeth. Run from CI on a pull request; a non-zero exit blocks the merge.
+///
+/// Two things are enforced, and neither is politeness:
+///
+/// 1. **Every acceptance criterion is ticked.** The spec is committed in the branch, so
+///    this reads the same file the reviewer sees.
+/// 2. **A HARD issue has an approved plan.** Approval is decided from the issue's own
+///    comments — the markers are self-describing — so CI needs a token and nothing else.
+///    No access to the daemon, its database, or its network.
+///
+/// Deliberately strict about a missing spec: "no spec" is exactly how someone bypasses
+/// the whole system, so it fails rather than passes quietly.
+async fn check(issue: u64) -> R<()> {
+    let path = format!(".lazyman/{issue}.md");
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        format!("{path}: {e}\nlazyman's spec must be committed alongside the change")
+    })?;
+    let spec = lazyman_core::spec::Spec::parse(&raw);
+    let mut problems: Vec<String> = Vec::new();
+
+    if spec.criteria.is_empty() {
+        problems.push("the spec lists no acceptance criteria".into());
+    }
+    for (done, text) in &spec.criteria {
+        if !done {
+            problems.push(format!("not ticked: {text}"));
+        }
+    }
+
+    if spec.verdict == Some(lazyman_core::Verdict::Hard) {
+        let kind = match env_or("LAZYMAN_FORGE", "github").to_ascii_lowercase().as_str() {
+            "gitea" => Kind::Gitea,
+            _ => Kind::GitHub,
+        };
+        let base = env::var("LAZYMAN_BASE_URL").unwrap_or_else(|_| match kind {
+            Kind::GitHub => "https://api.github.com".into(),
+            Kind::Gitea => "http://localhost:3000/api/v1".into(),
+        });
+        let forge = Forge::new(
+            kind,
+            &base,
+            &env::var("LAZYMAN_REPO").map_err(|_| "LAZYMAN_REPO is required")?,
+            &env::var("LAZYMAN_TOKEN").map_err(|_| "LAZYMAN_TOKEN is required")?,
+        );
+        // The LAST plan verdict wins: a spec edit posts `plan-stale` after an approval,
+        // and a stale approval must not still open the gate.
+        let comments = forge.comments(issue).await?;
+        match comments.iter().rev().find_map(|c| marker_kind(&c.body)) {
+            Some(k) if k == "plan-approved" => {}
+            Some(k) => problems.push(format!("this issue is HARD and its plan is not approved ({k})")),
+            None => problems.push("this issue is HARD and has no approved plan".into()),
+        }
+    }
+
+    if problems.is_empty() {
+        println!("lazyman: #{issue} ok — {} criteria ticked", spec.criteria.len());
+        return Ok(());
+    }
+    eprintln!("lazyman: #{issue} is not ready to merge\n");
+    for p in &problems {
+        eprintln!("  - {p}");
+    }
+    eprintln!("\nSpec: {path}");
+    Err(format!("{} unmet requirement(s)", problems.len()).into())
+}
+
+/// The kind out of a `<!-- lazyman:{kind}:{hash} -->` marker, for plan markers only.
+fn marker_kind(body: &str) -> Option<String> {
+    // rsplit_once, so a comment with no marker at all yields None rather than the whole
+    // body — otherwise a human comment starting "plan-…" would read as a verdict.
+    let (_, rest) = body.rsplit_once("<!-- lazyman:")?;
+    let kind = rest.split(':').next()?;
+    kind.starts_with("plan-").then(|| kind.to_string())
+}
+
 /// Days an issue stayed open. Hand-rolled rather than pulling in a date crate for one
 /// subtraction — both forges emit RFC 3339, and we only need the date part.
 fn open_days(created: &str, closed: Option<&str>) -> Option<i64> {
@@ -188,7 +274,16 @@ fn civil_day(ts: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::open_days;
+    use super::{marker_kind, open_days};
+
+    #[test]
+    fn reads_the_plan_verdict_out_of_a_comment_marker() {
+        assert_eq!(marker_kind("ok\n\n<!-- lazyman:plan-approved:abc123 -->"), Some("plan-approved".into()));
+        assert_eq!(marker_kind("<!-- lazyman:plan-revise:deadbeef -->"), Some("plan-revise".into()));
+        // Non-plan lazyman comments must not be mistaken for a verdict.
+        assert_eq!(marker_kind("<!-- lazyman:questions:abc -->"), None);
+        assert_eq!(marker_kind("just a human comment"), None);
+    }
 
     #[test]
     fn counts_days_across_a_month_and_a_leap_year() {

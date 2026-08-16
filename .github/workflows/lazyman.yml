@@ -1,0 +1,42 @@
+# The gate, with teeth.
+#
+# A checklist nobody is forced to complete is decoration. This is the mechanism that
+# makes the spec mean something: the merge is blocked until every acceptance criterion
+# is ticked, and — for issues triage judged HARD — until a plan has been approved.
+#
+# Mark this check as required in branch protection, or it is decoration again.
+name: lazyman
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Find the issue this PR closes
+        id: issue
+        run: |
+          # "Closes #123" in the PR body. No linked issue means nothing to enforce,
+          # which is itself worth failing on: it is how the whole system gets bypassed.
+          n=$(printf '%s' "$BODY" | grep -oiE '(close[sd]?|fixe?[sd]?|resolve[sd]?) +#[0-9]+' | head -1 | grep -oE '[0-9]+')
+          if [ -z "$n" ]; then
+            echo "::error::This PR does not say which issue it closes. Add 'Closes #N' to the description."
+            exit 1
+          fi
+          echo "number=$n" >> "$GITHUB_OUTPUT"
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p lazyman
+
+      - name: lazyman check
+        run: ./target/release/lazyman check ${{ steps.issue.outputs.number }}
+        env:
+          LAZYMAN_FORGE: github
+          LAZYMAN_REPO: ${{ github.repository }}
+          LAZYMAN_TOKEN: ${{ secrets.GITHUB_TOKEN }}

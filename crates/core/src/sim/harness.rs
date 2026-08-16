@@ -16,6 +16,7 @@ const P_OP_FAIL: u64 = 12;
 const P_SOLVE_EMPTY: u64 = 8;
 const P_VERIFY_FAIL: u64 = 25;
 const P_FOREIGN_PUSH: u64 = 4;
+const P_GRADE_PASS: u64 = 40;
 const MAX_ISSUES: u64 = 12;
 
 /// Stands in for the entire shell: forge, git, store, and model.
@@ -87,6 +88,21 @@ impl Sim {
                 Event::IssueSeen { id, title: format!("issue {id}") }
             }
             4 if !ids.is_empty() => Event::ClientReplied(*rng.pick(&ids)),
+            // A developer answering a HARD issue with their approach.
+            6 => {
+                let waiting: Vec<IssueId> = w
+                    .issues
+                    .values()
+                    .filter(|i| i.state == State::AwaitingPlan)
+                    .map(|i| i.id)
+                    .collect();
+                if waiting.is_empty() {
+                    self.now += 1;
+                    Event::Tick(self.now)
+                } else {
+                    Event::PlanSubmitted(*rng.pick(&waiting))
+                }
+            }
             5 if !ids.is_empty() => {
                 let id = *rng.pick(&ids);
                 Event::SpecEdited { issue: id, version: w.issues[&id].spec_version + 1 }
@@ -129,6 +145,22 @@ impl Sim {
                     let sha = format!("sha{}", self.next_sha);
                     self.branches.insert(format!("lazyman/{id}"), sha.clone());
                     Some(Event::SolveDone { issue: id, head: Some(sha) })
+                }
+            }
+
+            Effect::Grade(id) => {
+                if rng.chance(P_OP_FAIL) {
+                    Some(Event::OpFailed { issue: id, what: "grade".into() })
+                } else {
+                    let passed = rng.chance(P_GRADE_PASS);
+                    if passed {
+                        sometimes!("plan approved");
+                    }
+                    Some(Event::GradeDone {
+                        issue: id,
+                        passed,
+                        message: format!("grade v{}", rng.below(1_000_000)),
+                    })
                 }
             }
 

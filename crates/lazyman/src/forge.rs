@@ -121,7 +121,7 @@ impl Forge {
     /// local state, because local state is precisely what a crash destroys. This is the
     /// shell half of CLAUDE.md rule 4 — the core half is that `idem` is a stable hash.
     pub async fn comment(&self, issue: u64, body: &str, idem: &str) -> R<()> {
-        let marker = format!("<!-- lazyman:idem:{idem} -->");
+        let marker = format!("<!-- lazyman:{idem} -->");
         if self.comments(issue).await?.iter().any(|c| c.body.contains(&marker)) {
             return Ok(());
         }

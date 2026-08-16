@@ -33,6 +33,18 @@ impl World {
                 assert!(iss.head.is_some(), "I1: issue {id} has a PR but no commit");
             }
 
+            // I12 — the gate only ever applies to HARD issues, and approving a plan
+            // must never have produced code: HARD work belongs to a person.
+            if iss.state == State::PlanOk {
+                assert_eq!(
+                    iss.verdict,
+                    Some(crate::world::Verdict::Hard),
+                    "I12: issue {id} reached PlanOk without being judged HARD"
+                );
+                assert!(iss.pr.is_none(), "I12: lazyman opened a PR for HARD issue {id}");
+                assert!(iss.head.is_none(), "I12: lazyman wrote code for HARD issue {id}");
+            }
+
             // I11 — a repeatedly failing issue is parked, never retried forever.
             if iss.failures >= MAX_FAILURES {
                 assert_eq!(

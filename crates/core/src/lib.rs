@@ -58,6 +58,8 @@ pub mod coverage {
         "push rejected non-fast-forward",
         "duplicate issue delivered",
         "requirements edited while solving",
+        "plan graded REVISE",
+        "plan approved",
         "UNCLEAR answered, re-triaged",
         "issue quarantined after repeated failures",
         "stuck in-flight op re-driven after timeout",
