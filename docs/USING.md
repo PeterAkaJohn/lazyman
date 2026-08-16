@@ -215,10 +215,12 @@ Nothing here decides whether a verdict was right; you do. Look for `EASY` on iss
 took many days or many comments. Those are the misses that matter, and if triage cannot
 spot them, letting it open pull requests only industrialises the error.
 
-**Run it twice on the same set.** Verdicts are not deterministic. `UNCLEAR` and `HARD`
-both route to a human so a flip between them costs nothing, but `EASY` vs not-`EASY`
-decides whether a machine writes code unattended. A classifier that is right on average
-but unstable per-run is not safe to automate on.
+**Run it twice on the same set**, and make sure nothing was pushed in between — the
+repository content is an input, and a verdict that changes because the code changed tells
+you nothing. On the six-issue development set, two runs agreed 6/6 including the `EASY`.
+Confirm that on yours before trusting it: `EASY` vs not-`EASY` is what decides whether a
+machine writes code unattended, and a classifier that is right on average but unstable
+per-run is not safe to automate on.
 
 Budget roughly $0.50–1.00 an issue: triage is a full Claude Code session exploring the
 repository, not a cheap classification.

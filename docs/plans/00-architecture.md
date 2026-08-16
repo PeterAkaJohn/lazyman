@@ -494,14 +494,31 @@ into every session, and a verdict silently depends on which machine the daemon r
 This was not hypothetical: the development machine had a hook that rewrites how the
 model approaches problems.
 
-⚠ **Verdicts are not deterministic.** The same issue ("Support GitLab as a third forge")
-came back UNCLEAR on one run and HARD on the next. Both are defensible readings and both
-route to a human, so this particular disagreement costs nothing.
+**Verdict stability — measured, and my earlier claim was wrong.**
 
-The disagreement that *would* matter is EASY vs not-EASY, because that is the one that
-decides whether a machine writes code unattended. Calibration must therefore measure
-**stability**, not just accuracy: run the set twice and look at how often EASY flips. A
-verdict that is right on average but unstable per-run is not safe to automate on.
+I first reported that verdicts were nondeterministic, because "Support GitLab as a third
+forge" came back UNCLEAR on one run and HARD on the next. That comparison had a confound:
+the two runs saw **different repository content**, because code had been pushed in between.
+The input changed, so the verdict changing proves nothing.
+
+Measured properly — `calibrate 30` twice, same six issues, same repository state:
+
+| issue | run A | run B | |
+|---|---|---|---|
+| #7 Support GitLab as a third forge | HARD | HARD | — |
+| #6 Make the dashboard better | UNCLEAR | UNCLEAR | — |
+| #5 Add a `--version` flag | EASY | EASY | — |
+| #3 Make it faster | UNCLEAR | UNCLEAR | — |
+| #2 Fix the crash on empty search | UNCLEAR | UNCLEAR | — |
+| #1 Add CSV export to the invoice list | UNCLEAR | UNCLEAR | — |
+
+**6/6 identical, including the EASY.** $6.89 and $5.94 for the two runs — about $1 an issue.
+
+That is evidence, not proof: six issues, all synthetic, all opened and closed the same day,
+so `days` is 0 for every row and the set carries **no signal at all** about the failure
+this project exists to catch — a ticket that looked easy and took forty days. Run it twice
+on a real backlog before trusting it. But "verdicts are unstable" is not something this
+measurement supports, and it should not have been stated as a finding.
 
 **Known gap: quarantine is permanent.** Nothing un-quarantines an issue, so a transient
 outage that burns three retries parks it forever. Fine while a human watches the

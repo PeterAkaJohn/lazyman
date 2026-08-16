@@ -58,9 +58,9 @@ issue #7 "Support GitLab as a third forge"
 Sessions run with `CLAUDE_CONFIG_DIR` pointing at a directory holding credentials and
 nothing else, so a hook in the operator's own `~/.claude` cannot change a verdict.
 
-Verdicts are **not** deterministic — the same issue can come back UNCLEAR on one run and
-HARD on the next. Both route to a human, so that costs nothing; the flip that would
-matter is EASY vs not-EASY, and `calibrate` is how you measure it before trusting it.
+Measured on the same six issues twice, with the repository unchanged, verdicts were
+6/6 identical — including the EASY. Six synthetic issues is not a calibration, though:
+`calibrate` against a real backlog is how you find out whether the verdicts are any good.
 
 ## The EASY path
 
