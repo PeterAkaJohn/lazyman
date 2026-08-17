@@ -35,6 +35,32 @@ naming before the code changes:
 
 ### The shape: a stack, one PR per step
 
+> **SUPERSEDED — reversed after shipping. Kept because the reasoning below is where the
+> mistake is visible.**
+>
+> This shipped, and then did not work at all: the shell derived `lazyman/{id}` itself in
+> `solve` and `verify` instead of using the branch the core computed, so every step of a
+> stack checked out the same branch. 10,000 sim seeds and two unit tests passed anyway,
+> because the only consumer under test was the fake shell in the harness — which used
+> `Issue::branch()` correctly. It took running `lazyman go 9` against Gitea to find it.
+>
+> Fixing that (the branch now rides on `Effect::Solve`/`Verify`) prompted the better
+> question, which this section never asks: **what does a stack buy that commits do not?**
+> Exactly one thing — independent mergeability, landing step 1 while step 5 is being
+> written. **lazyman never merges.** Nothing in the system could ever use the one property
+> the whole mechanic existed to provide.
+>
+> So: one branch per issue, one commit per step, each step still solved and verified on
+> its own, one pull request after the last step passes. Per-step verification, per-step
+> failure localisation and step-by-step review all survive; `base_of()`, a PR number per
+> step, `PrOpened.branch`, two clauses of I13 and the dependency on a three-week-old
+> GitHub feature all go. The step loop moved from `PrOpened` to `VerifyDone`, which is
+> also why the PR now provably cannot open mid-plan.
+>
+> The visibility that a stack did give — something to look at after step 1 — is a comment
+> per verified step instead. An early PR would then collect unverified commits and break
+> I2's durable form, which is not a trade worth making.
+
 Confirmed rather than assumed. **GitHub shipped stacked pull requests on 2026-07-30**
 (public preview), and a stack there is exactly the portable mechanic: two or more pull
 requests where each targets the branch of the one below it, the bottom targeting the

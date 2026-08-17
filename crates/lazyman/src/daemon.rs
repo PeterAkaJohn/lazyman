@@ -65,68 +65,157 @@ pub struct Ctx {
     ///
     /// The core re-drives an in-flight state after STUCK_MS because it cannot tell a lost
     /// response from a slow one. That is right, and for a solve it is also expensive: a
-    /// step of a stacked plan routinely runs longer than ten minutes, so the re-drive
+    /// step of a multi-step plan routinely runs longer than ten minutes, so the re-drive
     /// queues a second full session behind the workspace lock and redoes the work when the
     /// first one finishes. A 7-step plan pays for every step twice.
+    ///
+    /// It doubles as the handle `lazyman stop` needs, which is why the value is an
+    /// `AbortHandle` rather than a bare marker.
     ///
     /// Deliberately **not** persisted, unlike `seen_replies`: the whole point is "a task
     /// is alive in *this* process". After a crash there is no task, the set is empty, and
     /// recovery re-drives exactly as it should. Persisting it would suppress the one
     /// re-drive that matters.
-    pub inflight: InflightSet,
+    pub inflight: Inflight,
 }
 
-pub type InflightSet = Arc<std::sync::Mutex<std::collections::BTreeSet<(&'static str, u64)>>>;
+/// Running model sessions, by `(kind, issue)`. The handle aborts the task, and because the
+/// `claude` child is spawned `kill_on_drop`, aborting kills the session with it.
+///
+/// `None` is a reservation: the slot is taken but the task has not been spawned yet. It
+/// exists so the check and the claim happen under one lock — without it two effects for
+/// the same issue could both find the slot free.
+pub type Inflight =
+    Arc<std::sync::Mutex<BTreeMap<(&'static str, u64), Option<tokio::task::AbortHandle>>>>;
 
-/// Marks an effect as being performed, and clears the mark on drop — including on panic,
-/// which a bare remove-at-the-end would leak and wedge the issue until restart.
-struct Inflight(InflightSet, &'static str, u64);
+/// Which effects run a model session, and so are worth deduplicating and stoppable.
+/// `PostComment`, `OpenPr`, `Push` and `Persist` are short, idempotent and cheap.
+fn session_kind(e: &Effect) -> Option<&'static str> {
+    match e {
+        Effect::Triage(_) => Some("triage"),
+        Effect::Solve { .. } => Some("solve"),
+        Effect::Verify { .. } => Some("verify"),
+        Effect::Grade(_) => Some("grade"),
+        _ => None,
+    }
+}
 
-impl Inflight {
-    /// `None` if this process is already performing that effect for that issue.
-    fn claim(set: &InflightSet, kind: &'static str, id: u64) -> Option<Self> {
-        if set.lock().unwrap().insert((kind, id)) {
-            Some(Inflight(set.clone(), kind, id))
-        } else {
-            None
+/// Frees the slot however the task ends — including on panic, which tokio catches and
+/// which a bare remove-after-await would therefore skip, wedging the issue until restart.
+struct Slot(Inflight, (&'static str, u64));
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// Perform an effect, skipping model sessions this process is already running.
+///
+/// The dedup is here rather than inside `perform` because this is where an `AbortHandle`
+/// exists, and `lazyman stop` needs one. It also avoids spawning a task only to discard it.
+pub fn spawn_effect(ctx: Arc<Ctx>, e: Effect) {
+    let Some(kind) = session_kind(&e) else {
+        tokio::spawn(perform(ctx, e));
+        return;
+    };
+    let key = (kind, e.issue());
+
+    // Reserve under the lock, so a concurrent re-drive cannot also find the slot free.
+    {
+        let mut inflight = ctx.inflight.lock().unwrap();
+        if inflight.contains_key(&key) {
+            let c = ctx.clone();
+            tokio::spawn(async move {
+                c.say(format!("#{} {kind} already running, ignoring re-drive", key.1)).await
+            });
+            return;
+        }
+        inflight.insert(key, None);
+    }
+
+    let c = ctx.clone();
+    let task = tokio::spawn(async move {
+        let _slot = Slot(c.inflight.clone(), key);
+        perform(c, e).await;
+    });
+    // Upgrade the reservation to something stoppable. Absent means the task already
+    // finished and dropped its `Slot`, so there is nothing left to stop.
+    let mut inflight = ctx.inflight.lock().unwrap();
+    if let Some(slot) = inflight.get_mut(&key) {
+        *slot = Some(task.abort_handle());
+    }
+}
+
+/// Kill the model session running for `issue`, if any. Returns what was stopped.
+pub fn abort_sessions(ctx: &Arc<Ctx>, issue: u64) -> Vec<&'static str> {
+    let mut inflight = ctx.inflight.lock().unwrap();
+    let keys: Vec<_> = inflight.keys().copied().filter(|(_, id)| *id == issue).collect();
+    let mut killed = Vec::new();
+    for key in keys {
+        // The aborted task never runs its `Slot` drop, so remove the entry here.
+        if let Some(Some(handle)) = inflight.remove(&key) {
+            handle.abort();
+            killed.push(key.0);
         }
     }
-}
-
-impl Drop for Inflight {
-    fn drop(&mut self) {
-        self.0.lock().unwrap().remove(&(self.1, self.2));
-    }
+    killed
 }
 
 #[cfg(test)]
 mod inflight_tests {
     use super::*;
 
-    #[test]
-    fn a_second_claim_is_refused_and_drop_releases() {
-        let set: InflightSet = Default::default();
-
-        let first = Inflight::claim(&set, "solve", 9).expect("first claim");
-        assert!(Inflight::claim(&set, "solve", 9).is_none(), "STUCK_MS re-drive must not run");
-        // Different issue, and different effect on the same issue, are independent.
-        assert!(Inflight::claim(&set, "solve", 10).is_some());
-        assert!(Inflight::claim(&set, "verify", 9).is_some());
-
-        drop(first);
-        assert!(Inflight::claim(&set, "solve", 9).is_some(), "drop must release the claim");
+    fn key(kind: &'static str, id: u64) -> (&'static str, u64) {
+        (kind, id)
     }
 
     #[test]
-    fn a_panicking_effect_still_releases() {
-        let set: InflightSet = Default::default();
-        let s = set.clone();
-        // A solve that panics must not wedge the issue until the next restart.
+    fn a_reserved_slot_blocks_a_second_claim_and_drop_frees_it() {
+        let inflight: Inflight = Default::default();
+
+        inflight.lock().unwrap().insert(key("solve", 9), None);
+        assert!(
+            inflight.lock().unwrap().contains_key(&key("solve", 9)),
+            "STUCK_MS re-drive must find the slot taken"
+        );
+        // Different issue, and a different session on the same issue, are independent.
+        assert!(!inflight.lock().unwrap().contains_key(&key("solve", 10)));
+        assert!(!inflight.lock().unwrap().contains_key(&key("verify", 9)));
+
+        let slot = Slot(inflight.clone(), key("solve", 9));
+        drop(slot);
+        assert!(inflight.lock().unwrap().is_empty(), "drop must free the slot");
+    }
+
+    #[test]
+    fn a_panicking_effect_still_frees_its_slot() {
+        let inflight: Inflight = Default::default();
+        inflight.lock().unwrap().insert(key("solve", 9), None);
+        let i = inflight.clone();
         let _ = std::panic::catch_unwind(move || {
-            let _busy = Inflight::claim(&s, "solve", 9).expect("claim");
+            let _slot = Slot(i, key("solve", 9));
             panic!("solve blew up");
         });
-        assert!(Inflight::claim(&set, "solve", 9).is_some(), "panic leaked the claim");
+        assert!(inflight.lock().unwrap().is_empty(), "panic leaked the slot");
+    }
+
+    #[test]
+    fn only_session_effects_are_tracked() {
+        assert_eq!(session_kind(&Effect::Triage(1)), Some("triage"));
+        assert_eq!(session_kind(&Effect::Grade(1)), Some("grade"));
+        assert_eq!(
+            session_kind(&Effect::Solve { issue: 1, branch: "b".into(), expect_head: None }),
+            Some("solve")
+        );
+        assert_eq!(session_kind(&Effect::Verify { issue: 1, branch: "b".into() }), Some("verify"));
+        // Cheap and idempotent: deduplicating these would break re-delivery, which is
+        // how rule 4 recovers from a crash between acting and recording.
+        assert_eq!(session_kind(&Effect::Persist), None);
+        assert_eq!(
+            session_kind(&Effect::Push { issue: 1, branch: "b".into(), expect_head: None }),
+            None
+        );
     }
 }
 
@@ -162,7 +251,7 @@ pub async fn pump(ctx: Arc<Ctx>, mut rx: mpsc::UnboundedReceiver<Event>) {
     while let Some(ev) = rx.recv().await {
         let effects = ctx.world.lock().await.step(ev);
         for e in effects {
-            tokio::spawn(perform(ctx.clone(), e));
+            spawn_effect(ctx.clone(), e);
         }
     }
 }
@@ -171,7 +260,7 @@ pub async fn pump(ctx: Arc<Ctx>, mut rx: mpsc::UnboundedReceiver<Event>) {
 pub async fn replay(ctx: Arc<Ctx>, effects: Vec<Effect>) {
     for e in effects {
         ctx.say(format!("re-driving {e:?}")).await;
-        tokio::spawn(perform(ctx.clone(), e));
+        spawn_effect(ctx.clone(), e);
     }
 }
 
@@ -197,10 +286,6 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
         }
 
         Effect::Triage(id) => {
-            let Some(_busy) = Inflight::claim(&ctx.inflight, "triage", id) else {
-                ctx.say(format!("#{id} triage already running, ignoring re-drive")).await;
-                return;
-            };
             ctx.say(format!("#{id} triage starting")).await;
             ctx.activity.lock().unwrap().insert(id, Vec::new());
             match triage(&ctx, id).await {
@@ -237,7 +322,7 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
                         ctx.say(format!("#{issue} PR #{pr} body not updated: {err}")).await;
                     }
                     ctx.say(format!("#{issue} {branch} -> PR #{pr} (base {base})")).await;
-                    let _ = ctx.tx.send(Event::PrOpened { issue, pr, branch });
+                    let _ = ctx.tx.send(Event::PrOpened { issue, pr });
                 }
                 Err(err) => {
                     ctx.say(format!("#{issue} open_pr failed: {err}")).await;
@@ -247,10 +332,6 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
         }
 
         Effect::Solve { issue: id, branch, expect_head } => {
-            let Some(_busy) = Inflight::claim(&ctx.inflight, "solve", id) else {
-                ctx.say(format!("#{id} solve already running, ignoring re-drive")).await;
-                return;
-            };
             ctx.say(format!("#{id} solve starting on {branch}")).await;
             ctx.activity.lock().unwrap().insert(id, Vec::new());
             match solve(&ctx, id, &branch, expect_head.as_deref()).await {
@@ -271,10 +352,6 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
         }
 
         Effect::Grade(id) => {
-            let Some(_busy) = Inflight::claim(&ctx.inflight, "grade", id) else {
-                ctx.say(format!("#{id} grade already running, ignoring re-drive")).await;
-                return;
-            };
             ctx.say(format!("#{id} grading plan")).await;
             ctx.activity.lock().unwrap().insert(id, Vec::new());
             match grade(&ctx, id).await {
@@ -299,10 +376,6 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
         }
 
         Effect::Verify { issue: id, branch } => {
-            let Some(_busy) = Inflight::claim(&ctx.inflight, "verify", id) else {
-                ctx.say(format!("#{id} verify already running, ignoring re-drive")).await;
-                return;
-            };
             ctx.say(format!("#{id} verifying {branch}")).await;
             match verify(&ctx, id, &branch).await {
                 Ok((passed, output)) => {
@@ -358,9 +431,9 @@ async fn solve(
     tokio::fs::write(dir.join(format!("{id}.md")), &spec_md).await?;
 
     let issue = ctx.forge.issue(id).await?;
-    // Which step of which plan, if this is a stacked implementation. The step's own
+    // Which step of which plan, if this is a multi-step implementation. The step's own
     // brief matters more than the whole plan here: the diff has to be reviewable alone.
-    let (plan, step_brief) = {
+    let (plan, step_brief, subject) = {
         let w = ctx.world.lock().await;
         let iss = &w.issues[&id];
         let plan = if iss.plan_approved {
@@ -368,7 +441,12 @@ async fn solve(
         } else {
             String::new()
         };
-        let brief = if iss.stacked() {
+        let subject = iss
+            .steps
+            .get(iss.step)
+            .map(|st| format!("#{id} step {}/{}: {}", iss.step + 1, iss.steps.len(), st.title))
+            .unwrap_or_else(|| format!("#{id}: {}", iss.title));
+        let brief = if iss.stepped() {
             let list: Vec<String> = iss
                 .steps
                 .iter()
@@ -383,10 +461,11 @@ async fn solve(
                 })
                 .collect();
             format!(
-                "This is step {} of {} in an approved plan. Implement ONLY this step.\n\n{}\n\n                 Steps marked `done` are already on the branch below yours — build on them, do \
+                "This is step {} of {} in an approved plan. Implement ONLY this step.\n\n{}\n\n\
+                 Steps marked `done` are already committed on this branch — build on them, do \
                  not redo them. Steps marked `later` are not yours: leaving a seam for them is \
                  correct, doing them early is not. Your step must leave the tree green by \
-                 itself, because its checks run before the later steps exist.",
+                 itself, because it is verified on its own before the next step starts.",
                 iss.step + 1,
                 iss.steps.len(),
                 list.join("\n")
@@ -394,7 +473,7 @@ async fn solve(
         } else {
             "This issue is implemented as a single change.".to_string()
         };
-        (plan, brief)
+        (plan, brief, subject)
     };
 
     let prompt = SOLVE_PROMPT
@@ -417,7 +496,9 @@ async fn solve(
     if !ctx.git.is_dirty().await? {
         return Ok((None, session.cost_usd));
     }
-    let sha = ctx.git.commit_all(&format!("#{id}: {}", issue.title)).await?;
+    // One commit per step, subject-lined with the step, so `git log --oneline` on the
+    // branch reads back as the approved plan.
+    let sha = ctx.git.commit_all(&subject).await?;
     ctx.git.push(branch, expect_head).await?;
 
     // The PR is opened later, by a separate effect, so the body has to outlive this step.
@@ -461,8 +542,8 @@ async fn grade(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String, Vec<String>, f64)> {
 /// Pull the `steps` fenced block out of an approved plan's feedback.
 ///
 /// Absent or empty is fine and means "one indivisible change" — the issue implements on a
-/// single branch rather than a stack. Only a plan the grader actually broke into steps
-/// gets stacked, which keeps a two-line plan from becoming a two-PR ceremony.
+/// one commit rather than several. Only a plan the grader actually broke into steps gets
+/// step-by-step treatment, which keeps a two-line plan from becoming a ceremony.
 fn parse_steps(message: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut inside = false;

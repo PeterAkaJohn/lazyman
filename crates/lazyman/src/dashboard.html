@@ -127,13 +127,11 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 
-// A stacked issue has one PR per step, so show progress rather than a single number.
-const stackCell = i => {
+// A multi-step plan has ONE pull request, opened only after the last step passes — so
+// until then the useful number is which step it is on, not a PR that does not exist yet.
+const stepCell = i => {
   const steps = i.steps || [];
-  if (steps.length > 1) {
-    const open = steps.filter(s => s.pr).length;
-    return `${open}/${steps.length}` + (open ? ` · #${steps.find(s => s.pr).pr}…` : '');
-  }
+  if (steps.length > 1 && !i.pr) return `step ${(i.step || 0) + 1}/${steps.length}`;
   return i.pr ? '#' + i.pr : '—';
 };
 
@@ -160,11 +158,14 @@ async function refresh() {
       <td>${esc(i.title)}</td>
       <td><span class="badge ${i.state}">${i.state}</span></td>
       <td class="num">${i.verdict ?? '—'}</td>
-      <td class="num">${stackCell(i)}</td>
+      <td class="num">${stepCell(i)}</td>
       <td class="num">v${i.spec_version}</td>
       <td class="num">${i.failures || '—'}</td>
-      <td>${i.state === 'PlanOk' && canEdit
+      <td>${!canEdit ? '' :
+              i.state === 'PlanOk'
             ? `<button data-go="${i.id}">Go${i.steps.length > 1 ? ` (${i.steps.length} steps)` : ''}</button>`
+            : (i.state === 'Solving' || i.state === 'VerifyFailed') && i.plan_approved
+            ? `<button data-stop="${i.id}">Stop</button>`
             : ''}</td>
     </tr>`).join('');
   for (const b of document.querySelectorAll('button[data-go]')) {
@@ -172,6 +173,15 @@ async function refresh() {
       ev.stopPropagation();               // do not also open the editor
       b.disabled = true;
       const r = await fetch(`/api/go/${b.dataset.go}`, { method: 'POST' });
+      if (!r.ok) { alert(await r.text()); b.disabled = false; }
+      refresh(); refreshAudit();
+    };
+  }
+  for (const b of document.querySelectorAll('button[data-stop]')) {
+    b.onclick = async ev => {
+      ev.stopPropagation();
+      b.disabled = true;
+      const r = await fetch(`/api/stop/${b.dataset.stop}`, { method: 'POST' });
       if (!r.ok) { alert(await r.text()); b.disabled = false; }
       refresh(); refreshAudit();
     };

@@ -79,6 +79,11 @@ impl Model {
                     .current_dir(cwd)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
+                    // Without this, `lazyman stop` aborts the task and orphans the model
+                    // session: it keeps reading the repo and keeps costing, and its output
+                    // goes nowhere because the state machine has already parked the issue.
+                    // A stop that leaves the expensive part running is not a stop.
+                    .kill_on_drop(true)
                     .spawn()
                     .map_err(|e| format!("could not start claude: {e}"))?;
 

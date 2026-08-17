@@ -226,9 +226,19 @@ plan against the actual code and keeps asking until it holds up — the plan for
 development went through five rounds, with the estimate moving 3 → 8 → 11 → 12 → 13 days,
 a reason attached to each increase.
 
-Once approved, **`lazyman go <issue>`** implements it as a stack: one branch and one pull
-request per step of the plan, each based on the one below it. Nothing starts without that
-command.
+Once approved, **`lazyman go <issue>`** implements it a step at a time: each step of the
+plan is solved and verified on its own and lands as its own commit on `lazyman/<issue>`,
+and one pull request opens after the last step passes. Nothing starts without that command.
+
+**`lazyman stop <issue>`** is the brake, and you will want it: a seven-step plan is hours
+of unattended model work. It kills the running session and parks the issue back at
+`PlanOk`, keeping the approved plan and every commit already made — `lazyman go` then
+resumes from the step it stopped on. Without it, stopping meant killing the daemon, and
+since anything in flight is re-driven on boot, starting it again just resumed the work.
+
+A step that fails verification stops the plan there and comments the output. No pull
+request exists yet, so nobody is reviewing a half-implemented plan; fix the cause, or
+`lazyman chat` the issue, and `go` again.
 
 You can constrain where a change may go with a `## Scope` section in the spec — a list of
 files and directories. `lazyman check` fails a pull request that touches anything outside

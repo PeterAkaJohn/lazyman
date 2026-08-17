@@ -27,6 +27,7 @@ pub async fn serve(ctx: Arc<Ctx>, bind: &str) {
         .route("/api/audit", get(audit))
         .route("/api/chat/{issue}", post(chat))
         .route("/api/go/{issue}", post(go))
+        .route("/api/stop/{issue}", post(stop))
         .route("/api/paths", get(paths))
         .with_state(ctx);
 
@@ -235,6 +236,57 @@ async fn go(State(ctx): State<Arc<Ctx>>, Path(issue): Path<u64>, headers: Header
     ))
     .await;
     (StatusCode::ACCEPTED, Json(serde_json::json!({ "steps": steps }))).into_response()
+}
+
+/// The brake for `go`. Kills the running model session and parks the issue at `PlanOk`.
+///
+/// Deliberately not a "cancel" — nothing is discarded. The plan stays approved and every
+/// finished commit stays on the branch, so `go` resumes from the step it stopped on.
+async fn stop(
+    State(ctx): State<Arc<Ctx>>,
+    Path(issue): Path<u64>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let who = match may_write(&ctx, &headers) {
+        Ok(w) => w,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
+    let (state, step, steps) = {
+        let w = ctx.world.lock().await;
+        match w.issues.get(&issue) {
+            Some(i) => (i.state, i.step + 1, i.steps.len().max(1)),
+            None => {
+                return (StatusCode::NOT_FOUND, "lazyman does not know that issue.").into_response();
+            }
+        }
+    };
+    if !matches!(state, lazyman_core::State::Solving | lazyman_core::State::VerifyFailed) {
+        return (
+            StatusCode::CONFLICT,
+            format!("#{issue} is {state:?} — there is no implementation running to stop."),
+        )
+            .into_response();
+    }
+
+    // Kill the session first, then park. The other order leaves a live model session
+    // writing to a branch the core has already decided is parked.
+    let killed = crate::daemon::abort_sessions(&ctx, issue);
+    let _ = ctx.tx.send(Event::Stop(issue));
+    let _ = ctx.store.audit(now_ms(), issue, &who, &format!("stopped at step {step}/{steps}"));
+    ctx.say(format!(
+        "#{issue} stopped at step {step}/{steps} by {who}{}",
+        if killed.is_empty() {
+            String::new()
+        } else {
+            format!(" — killed {}", killed.join(", "))
+        }
+    ))
+    .await;
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "step": step, "steps": steps, "killed": killed })),
+    )
+        .into_response()
 }
 
 fn truncate(s: &str, n: usize) -> String {

@@ -78,7 +78,7 @@ fn a_second_solve_must_be_verified_again() {
     w.step(Event::TriageDone { issue: 1, verdict: Verdict::Easy, message: "ok".into() });
     w.step(Event::SolveDone { issue: 1, head: Some("aaa".into()) });
     w.step(Event::VerifyDone { issue: 1, passed: true, output: String::new() });
-    w.step(Event::PrOpened { issue: 1, pr: 7, branch: "lazyman/1".into() });
+    w.step(Event::PrOpened { issue: 1, pr: 7 });
     assert_eq!(w.issues[&1].state, lazyman_core::State::PrOpen);
 
     // A developer pushes back; lazyman solves again and produces a different commit.
@@ -120,11 +120,14 @@ fn an_open_pr_from_the_boolean_era_reverifies_instead_of_panicking() {
     );
 }
 
-/// A HARD issue with an approved plan implements as a stack: one branch and one pull
-/// request per step, each based on the step below it. That chain is what GitHub recognises
-/// as a stacked pull request, and what Gitea serves as plain base-branch PRs.
+/// A HARD issue with an approved plan implements as commits on ONE branch, with ONE pull
+/// request at the end.
+///
+/// This was a stack — a branch and a PR per step, each based on the one below. The only
+/// thing that shape bought over commits was independent mergeability, and lazyman never
+/// merges, so nothing could use it. What it cost is in the git history of this file.
 #[test]
-fn an_approved_plan_implements_as_a_stack() {
+fn an_approved_plan_implements_as_commits_on_one_branch() {
     use lazyman_core::{Effect, Event, State, Verdict};
 
     let mut w = World::default();
@@ -142,14 +145,12 @@ fn an_approved_plan_implements_as_a_stack() {
     assert_eq!(w.issues[&9].state, State::PlanOk);
     assert!(w.issues[&9].plan_approved);
 
-    let mut opened: Vec<(String, String)> = Vec::new();
     let mut effects = w.step(Event::GoAhead(9));
 
     for step in 1..=3 {
         // The branch as carried on the effect, not as recomputed from the world. The
         // shell has only the effect, and asserting the world's `branch()` here is what
-        // let a shell that derived `lazyman/{id}` itself ship: every step of the stack
-        // checked out one branch, so steps 2..n silently overwrote step 1.
+        // let a shell that derived the name itself ship — see the git history.
         let solving = effects
             .iter()
             .find_map(|e| match e {
@@ -157,44 +158,41 @@ fn an_approved_plan_implements_as_a_stack() {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("step {step} should solve, got {effects:?}"));
-        assert_eq!(solving, format!("lazyman/9-{step}"), "Solve carried the wrong branch");
-        assert_eq!(w.issues[&9].branch(), solving);
+        assert_eq!(solving, "lazyman/9", "every step commits on the issue's one branch");
+        assert_eq!(w.issues[&9].step, step - 1);
 
         w.step(Event::SolveDone { issue: 9, head: Some(format!("sha{step}")) });
         effects = w.step(Event::VerifyDone { issue: 9, passed: true, output: String::new() });
 
-        let (head, base) = effects
-            .iter()
-            .find_map(|e| match e {
-                Effect::OpenPr { head, base, .. } => Some((head.clone(), base.clone())),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("step {step} produced no OpenPr: {effects:?}"));
-        opened.push((head.clone(), base));
-
-        effects = w.step(Event::PrOpened { issue: 9, pr: 100 + step as u64, branch: head });
+        // THE INVARIANT: no pull request exists until the last step has passed. A PR
+        // opened at step 1 would then accumulate four unverified commits.
+        let pr = effects.iter().find_map(|e| match e {
+            Effect::OpenPr { head, base, .. } => Some((head.clone(), base.clone())),
+            _ => None,
+        });
+        if step < 3 {
+            assert!(pr.is_none(), "step {step} of 3 must not open a PR: {effects:?}");
+            assert_eq!(w.issues[&9].pr, None);
+            assert_eq!(w.issues[&9].state, State::Solving, "it must go straight to the next step");
+        } else {
+            let (head, base) = pr.expect("the last step must open the one PR");
+            assert_eq!(head, "lazyman/9");
+            assert_eq!(base, "main", "one PR against the base branch, not a chain");
+        }
     }
 
-    // Each PR is based on the branch below it. That is the entire mechanic.
-    assert_eq!(
-        opened,
-        vec![
-            ("lazyman/9-1".to_string(), "main".to_string()),
-            ("lazyman/9-2".to_string(), "lazyman/9-1".to_string()),
-            ("lazyman/9-3".to_string(), "lazyman/9-2".to_string()),
-        ]
-    );
-    assert_eq!(w.issues[&9].state, State::PrOpen, "the last step settles the issue");
-    let prs: Vec<Option<u64>> = w.issues[&9].steps.iter().map(|s| s.pr).collect();
-    assert_eq!(prs, vec![Some(101), Some(102), Some(103)]);
+    let effects = w.step(Event::PrOpened { issue: 9, pr: 101 });
+    assert_eq!(w.issues[&9].state, State::PrOpen);
+    assert_eq!(w.issues[&9].pr, Some(101));
+    assert!(!effects.is_empty());
 }
 
-/// REGRESSION: a redelivered PrOpened from an earlier step used to be recorded against
-/// whichever step was current, putting one pull request on two steps. The event carries
-/// the branch it was opened for so attribution is exact rather than inferred.
+/// `lazyman go` used to be a one-way door: the only exits from `Solving` were finishing or
+/// quarantining, so stopping meant killing the daemon — and since anything in flight is
+/// re-driven on boot, starting it again resumed the work. `Stop` parks it instead.
 #[test]
-fn a_redelivered_pr_event_is_attributed_by_branch() {
-    use lazyman_core::{Event, Verdict};
+fn stop_parks_an_implementation_without_losing_the_plan() {
+    use lazyman_core::{Event, State, Verdict};
 
     let mut w = World::default();
     w.step(Event::IssueSeen { id: 9, title: "t".into() });
@@ -204,19 +202,34 @@ fn a_redelivered_pr_event_is_attributed_by_branch() {
         issue: 9,
         passed: true,
         message: "go".into(),
-        steps: vec!["one".into(), "two".into()],
+        steps: vec!["one".into(), "two".into(), "three".into()],
     });
     w.step(Event::GoAhead(9));
+
+    // Finish step 1, then stop while step 2 is solving.
     w.step(Event::SolveDone { issue: 9, head: Some("sha1".into()) });
     w.step(Event::VerifyDone { issue: 9, passed: true, output: String::new() });
-    w.step(Event::PrOpened { issue: 9, pr: 101, branch: "lazyman/9-1".into() });
+    assert_eq!(w.issues[&9].step, 1, "step 1 passed, so step 2 started");
 
-    // Now on step 2, with step 1's event arriving again.
+    let effects = w.step(Event::Stop(9));
+    assert_eq!(w.issues[&9].state, State::PlanOk, "parked where GoAhead found it");
+    assert!(w.issues[&9].plan_approved, "the plan is not discarded");
+    assert_eq!(w.issues[&9].step, 1, "and it resumes from the step it stopped on");
+    assert_eq!(w.issues[&9].head.as_deref(), Some("sha1"), "step 1's commit survives");
+    assert!(effects.iter().any(|e| matches!(e, lazyman_core::Effect::PostComment { .. })));
+
+    // Resuming continues from step 2, not from the top of the plan.
+    w.step(Event::GoAhead(9));
+    assert_eq!(w.issues[&9].state, State::Solving);
     assert_eq!(w.issues[&9].step, 1);
+
+    // Stop is only for a running implementation. An open PR is not one.
     w.step(Event::SolveDone { issue: 9, head: Some("sha2".into()) });
     w.step(Event::VerifyDone { issue: 9, passed: true, output: String::new() });
-    w.step(Event::PrOpened { issue: 9, pr: 101, branch: "lazyman/9-1".into() });
-
-    assert_eq!(w.issues[&9].steps[1].pr, None, "step 1's PR must not land on step 2");
-    assert_eq!(w.issues[&9].steps[0].pr, Some(101));
+    w.step(Event::SolveDone { issue: 9, head: Some("sha3".into()) });
+    w.step(Event::VerifyDone { issue: 9, passed: true, output: String::new() });
+    w.step(Event::PrOpened { issue: 9, pr: 101 });
+    assert_eq!(w.issues[&9].state, State::PrOpen);
+    assert!(w.step(Event::Stop(9)).is_empty(), "Stop must be a no-op on an open PR");
+    assert_eq!(w.issues[&9].state, State::PrOpen);
 }

@@ -386,9 +386,8 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         .map(|i| {
             let state = i["state"].as_str().unwrap_or("?");
             let steps = i["steps"].as_array().map(|a| a.len()).unwrap_or(0);
-            let pr = if steps > 1 {
-                let open = i["steps"].as_array().unwrap().iter().filter(|s| !s["pr"].is_null()).count();
-                format!("{open}/{steps} steps")
+            let pr = if steps > 1 && i["pr"].is_null() {
+                format!("step {}/{steps}", i["step"].as_u64().unwrap_or(0) + 1)
             } else if let Some(n) = i["pr"].as_u64() {
                 format!("#{n}")
             } else {

@@ -103,6 +103,25 @@ impl Sim {
                     Event::GoAhead(*rng.pick(&ready))
                 }
             }
+            // A human hitting the brake on a running implementation. Rarer than GoAhead
+            // deliberately: most runs should finish, or Stop would starve the step loop
+            // and the interesting states past it.
+            9 => {
+                let running: Vec<IssueId> = w
+                    .issues
+                    .values()
+                    .filter(|i| {
+                        matches!(i.state, State::Solving | State::VerifyFailed) && i.plan_approved
+                    })
+                    .map(|i| i.id)
+                    .collect();
+                if running.is_empty() {
+                    self.now += 1;
+                    Event::Tick(self.now)
+                } else {
+                    Event::Stop(*rng.pick(&running))
+                }
+            }
             // A developer pushing back, including on issues that quarantined.
             7 if !ids.is_empty() => Event::ChatRequested(*rng.pick(&ids)),
             // A developer answering a HARD issue with their approach.
@@ -224,13 +243,21 @@ impl Sim {
                     iss.head,
                     iss.verified_head
                 );
+                // The one PR must not open while steps remain — the whole reason the
+                // step loop hangs off VerifyDone rather than off this event.
+                assert!(
+                    iss.last_step(),
+                    "OpenPr for issue {issue} at step {} of {}",
+                    iss.step + 1,
+                    iss.steps.len()
+                );
                 if let Some(pr) = self.prs.get(&head) {
                     sometimes!("PR create found existing branch");
-                    Some(Event::PrOpened { issue, pr: *pr, branch: head })
+                    Some(Event::PrOpened { issue, pr: *pr })
                 } else {
                     self.next_pr += 1;
                     self.prs.insert(head.clone(), self.next_pr);
-                    Some(Event::PrOpened { issue, pr: self.next_pr, branch: head })
+                    Some(Event::PrOpened { issue, pr: self.next_pr })
                 }
             }
 

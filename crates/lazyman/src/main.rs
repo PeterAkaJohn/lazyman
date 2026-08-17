@@ -11,6 +11,7 @@
 //! lazyman chat 43 "..."    argue with the change; lazyman revises and re-verifies
 //! lazyman chat 43 @f.rs ".."   ... with a file attached
 //! lazyman go 43            start implementing an approved plan
+//! lazyman stop 43           park it again, keeping the plan and the commits
 //! lazyman status            the queue, and what needs a human
 //! lazyman tui               the same, live, with keys
 //! lazyman paths forge       paths in the watched repo, for @-completion
@@ -85,6 +86,14 @@ async fn main() -> R<()> {
             .and_then(|s| s.trim_start_matches('#').parse().ok())
             .ok_or("usage: lazyman go <issue>")?;
         return go(issue).await;
+    }
+
+    if args.first().map(String::as_str) == Some("stop") {
+        let issue = args
+            .get(1)
+            .and_then(|s| s.trim_start_matches('#').parse().ok())
+            .ok_or("usage: lazyman stop <issue>")?;
+        return stop(issue).await;
     }
 
     // `check` runs in CI, where none of the daemon's configuration exists. Dispatch it
@@ -290,7 +299,7 @@ _lazyman() {
   if [[ $cur == @* ]]; then
     COMPREPLY=($(compgen -P @ -W "$(lazyman paths "${cur#@}" 2>/dev/null)" -- "${cur#@}"))
   else
-    COMPREPLY=($(compgen -W "status tui chat go check calibrate paths completions" -- "$cur"))
+    COMPREPLY=($(compgen -W "status tui chat go stop check calibrate paths completions" -- "$cur"))
   fi
 }
 complete -F _lazyman lazyman
@@ -302,13 +311,13 @@ _lazyman() {
     local q=${words[$CURRENT]#@}
     compadd -P @ -- ${(f)"$(lazyman paths $q 2>/dev/null)"}
   else
-    compadd status tui chat go check calibrate paths completions
+    compadd status tui chat go stop check calibrate paths completions
   fi
 }
 _lazyman "$@"
 "#,
         "fish" => r#"# lazyman completions fish > ~/.config/fish/completions/lazyman.fish
-complete -c lazyman -n __fish_use_subcommand -a "status tui chat go check calibrate paths completions"
+complete -c lazyman -n __fish_use_subcommand -a "status tui chat go stop check calibrate paths completions"
 complete -c lazyman -n 'string match -q "@*" -- (commandline -ct)' -f   -a '(printf "@%s
 " (lazyman paths (string replace -r "^@" "" -- (commandline -ct)) 2>/dev/null))'
 "#,
@@ -410,10 +419,11 @@ async fn status() -> R<()> {
         let state = i["state"].as_str().unwrap_or("?");
         let steps = i["steps"].as_array().map(|a| a.len()).unwrap_or(0);
 
-        // A stacked issue's progress is "how many steps have PRs", not one number.
-        let pr = if steps > 1 {
-            let open = i["steps"].as_array().unwrap().iter().filter(|s| !s["pr"].is_null()).count();
-            format!("{open}/{steps} steps")
+        // A multi-step issue's progress is which step it is on: there is one PR and it
+        // does not exist until the last step has passed, so a PR number says nothing
+        // until then.
+        let pr = if steps > 1 && i["pr"].is_null() {
+            format!("step {}/{steps}", i["step"].as_u64().unwrap_or(0) + 1)
         } else if let Some(n) = i["pr"].as_u64() {
             format!("PR #{n}")
         } else {
@@ -479,11 +489,44 @@ async fn go(issue: u64) -> R<()> {
         .and_then(|v| v["steps"].as_u64())
         .unwrap_or(0);
     if steps > 1 {
-        println!("#{issue} · {steps} steps, one pull request each, stacked in order\n");
+        println!(
+            "#{issue} · {steps} steps, one commit each on lazyman/{issue}, one PR at the end\n"
+        );
     } else {
         println!("#{issue} · implementing\n");
     }
     follow(&http, &base, issue).await
+}
+
+/// Stop a running implementation. Does not follow the feed afterwards: there is nothing
+/// left to watch, which is the point.
+async fn stop(issue: u64) -> R<()> {
+    let (http, base, token, who) = client()?;
+    let resp = http
+        .post(format!("{base}/api/stop/{issue}"))
+        .header("X-Lazyman-Token", &token)
+        .header("X-Lazyman-Who", &who)
+        .send()
+        .await
+        .map_err(|e| format!("could not reach lazyman at {base}: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("{}: {}", resp.status(), resp.text().await.unwrap_or_default()).into());
+    }
+    let v = resp.json::<serde_json::Value>().await.unwrap_or_default();
+    let (step, steps) = (v["step"].as_u64().unwrap_or(0), v["steps"].as_u64().unwrap_or(0));
+    let killed: Vec<&str> = v["killed"].as_array().map_or_else(Vec::new, |a| {
+        a.iter().filter_map(|k| k.as_str()).collect()
+    });
+    println!("#{issue} stopped at step {step}/{steps}.");
+    if !killed.is_empty() {
+        println!("Killed the running {} session.", killed.join(" and "));
+    }
+    println!(
+        "The plan is still approved and the finished commits are still on lazyman/{issue}.\n\
+         `lazyman go {issue}` resumes from step {step}."
+    );
+    Ok(())
 }
 
 pub(crate) fn client() -> R<(reqwest::Client, String, String, String)> {
@@ -633,7 +676,7 @@ async fn check(issue: u64) -> R<()> {
 /// Files this branch changed relative to the base.
 ///
 /// `origin/$BASE...HEAD` — three dots, so it is the changes on this branch rather than
-/// every difference from a base that has moved on since. For a stacked pull request the
+/// every difference from a base that has moved on since. For a multi-step plan the
 /// base is the step below, which is exactly right: each step is judged on its own diff.
 fn changed_files() -> R<Vec<String>> {
     let base = env_or("LAZYMAN_BASE_BRANCH", "main");

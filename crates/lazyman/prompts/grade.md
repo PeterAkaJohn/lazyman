@@ -78,11 +78,11 @@ Then a blank line, then a message posted verbatim to the issue for the developer
   ```
   ````
 
-  **Each step becomes its own branch and its own pull request**, based on the one below
-  it, so they are reviewed and merged in order. That means every step has to stand alone:
-  it must leave the tree green on its own, because its checks run before the next step
-  exists. A step that only compiles once the following one lands is not a step — merge it
-  into its neighbour.
+  **Each step is implemented and verified on its own and lands as its own commit** on one
+  branch; a single pull request opens once the last step has passed. So every step has to
+  stand alone: it must leave the tree green by itself, because it is checked before the next
+  step is written. A step that only compiles once the following one lands is not a step —
+  merge it into its neighbour.
 
   These are the developer's steps, not yours. Use their sequence and their words where you
   can; you are transcribing a plan you just approved, not rewriting it. If the plan is

@@ -98,22 +98,29 @@ issue #9 "Watch several repos from one daemon"
   → APPROVED: "Start Monday", four things to watch
 ```
 
-An approved plan is a mandate, so lazyman implements it — as a **stack**, one pull
-request per step, each based on the branch below it:
+An approved plan is a mandate, so lazyman implements it — one step at a time, each solved
+and verified on its own, each landing as its own commit on **one** branch:
 
 ```
-lazyman/9-1  base: main         PR #12   core keying
-lazyman/9-2  base: lazyman/9-1  PR #13   per-repo cursor
-lazyman/9-3  base: lazyman/9-2  PR #14   scope I1
+lazyman/9  ┌ #9 step 1/3: core keying          ✓ verified
+           ├ #9 step 2/3: per-repo cursor       ✓ verified
+           └ #9 step 3/3: scope I1             ✓ verified  → PR #12, base main
 ```
 
-That chain is what GitHub recognises as a stacked pull request, and what Gitea serves as
-plain base-branch PRs. Each step must leave the tree green on its own, because its checks
-run before the later steps exist.
+A step that fails verification stops the plan there and comments; the PR does not exist
+yet, so nobody is reviewing a half-implemented change. `git log` on the branch reads back
+as the approved plan.
+
+This was a stack — a branch and a PR per step, each based on the one below. The only thing
+that shape bought over commits was landing step 1 while step 5 was still being written,
+and **lazyman never merges**, so nothing here could use it. It cost per-step PR
+bookkeeping, an invariant, and a dependency on a GitHub feature three weeks old.
 
 Approving does not start it. `lazyman go 9` does — approving a plan should not silently
 launch hours of unattended work, and the approver is often not the person who wants it
-started now.
+started now. `lazyman stop 9` is the brake: it kills the running model session and parks
+the issue back at `PlanOk`, keeping the plan and every finished commit, so `go` resumes
+from the step it stopped on rather than the top.
 
 The gate has teeth because CI enforces it, not because it asks nicely:
 

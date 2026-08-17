@@ -58,28 +58,29 @@ impl World {
                 );
             }
 
-            // I13 — the stack is contiguous and never runs ahead of itself.
-            if iss.stacked() {
+            // I13 — the step cursor stays inside the plan, and the one pull request never
+            // opens mid-plan. The per-step-PR clauses this used to carry went away with
+            // the stack: there is one PR per issue now, so there is nothing to attribute
+            // to a step and no way for two steps to share a number.
+            if iss.stepped() {
                 assert!(
                     iss.step < iss.steps.len(),
                     "I13: issue {id} is on step {} of {} steps",
                     iss.step,
                     iss.steps.len()
                 );
-                // Every step below the cursor has landed a PR; none above has.
-                for (n, st) in iss.steps.iter().enumerate() {
-                    if n < iss.step {
-                        assert!(st.pr.is_some(), "I13: step {n} of issue {id} has no PR but step {} started", iss.step);
-                    } else if n > iss.step {
-                        assert!(st.pr.is_none(), "I13: step {n} of issue {id} has a PR before it was started");
-                    }
+                // The negative space: a PR that exists while steps remain would mean a
+                // reviewer holding a half-implemented plan that lazyman still intends to
+                // push to. Opening it is gated on `last_step()` in two places, and this
+                // is what catches a third path appearing.
+                if let Some(pr) = iss.pr {
+                    assert!(
+                        iss.last_step(),
+                        "I13: issue {id} has PR #{pr} open at step {} of {}",
+                        iss.step + 1,
+                        iss.steps.len()
+                    );
                 }
-                // I1, per step: two steps must never claim the same pull request.
-                let mut prs: Vec<u64> = iss.steps.iter().filter_map(|st| st.pr).collect();
-                prs.sort_unstable();
-                let before = prs.len();
-                prs.dedup();
-                assert_eq!(before, prs.len(), "I1: two steps of issue {id} share a PR");
             }
             if iss.state == State::PlanOk {
                 assert_eq!(
