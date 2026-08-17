@@ -162,6 +162,9 @@ async fn main() -> R<()> {
         ),
         workspace: Mutex::new(()),
         activity: std::sync::Mutex::new(Default::default()),
+        // Deliberately empty on boot: see `Ctx::inflight`. Nothing is running yet, so
+        // recovery must be free to re-drive whatever was in flight when we died.
+        inflight: Default::default(),
     });
 
     if args.first().map(String::as_str) == Some("calibrate") {

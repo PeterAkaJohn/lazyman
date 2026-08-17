@@ -61,6 +61,73 @@ pub struct Ctx {
     /// std Mutex, not tokio: it is written from a sync callback inside the stream
     /// parser, which cannot await. Held for a push and released immediately.
     pub activity: std::sync::Mutex<BTreeMap<u64, Vec<String>>>,
+    /// Model-session effects this process is performing right now, as `(kind, issue)`.
+    ///
+    /// The core re-drives an in-flight state after STUCK_MS because it cannot tell a lost
+    /// response from a slow one. That is right, and for a solve it is also expensive: a
+    /// step of a stacked plan routinely runs longer than ten minutes, so the re-drive
+    /// queues a second full session behind the workspace lock and redoes the work when the
+    /// first one finishes. A 7-step plan pays for every step twice.
+    ///
+    /// Deliberately **not** persisted, unlike `seen_replies`: the whole point is "a task
+    /// is alive in *this* process". After a crash there is no task, the set is empty, and
+    /// recovery re-drives exactly as it should. Persisting it would suppress the one
+    /// re-drive that matters.
+    pub inflight: InflightSet,
+}
+
+pub type InflightSet = Arc<std::sync::Mutex<std::collections::BTreeSet<(&'static str, u64)>>>;
+
+/// Marks an effect as being performed, and clears the mark on drop — including on panic,
+/// which a bare remove-at-the-end would leak and wedge the issue until restart.
+struct Inflight(InflightSet, &'static str, u64);
+
+impl Inflight {
+    /// `None` if this process is already performing that effect for that issue.
+    fn claim(set: &InflightSet, kind: &'static str, id: u64) -> Option<Self> {
+        if set.lock().unwrap().insert((kind, id)) {
+            Some(Inflight(set.clone(), kind, id))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&(self.1, self.2));
+    }
+}
+
+#[cfg(test)]
+mod inflight_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_claim_is_refused_and_drop_releases() {
+        let set: InflightSet = Default::default();
+
+        let first = Inflight::claim(&set, "solve", 9).expect("first claim");
+        assert!(Inflight::claim(&set, "solve", 9).is_none(), "STUCK_MS re-drive must not run");
+        // Different issue, and different effect on the same issue, are independent.
+        assert!(Inflight::claim(&set, "solve", 10).is_some());
+        assert!(Inflight::claim(&set, "verify", 9).is_some());
+
+        drop(first);
+        assert!(Inflight::claim(&set, "solve", 9).is_some(), "drop must release the claim");
+    }
+
+    #[test]
+    fn a_panicking_effect_still_releases() {
+        let set: InflightSet = Default::default();
+        let s = set.clone();
+        // A solve that panics must not wedge the issue until the next restart.
+        let _ = std::panic::catch_unwind(move || {
+            let _busy = Inflight::claim(&s, "solve", 9).expect("claim");
+            panic!("solve blew up");
+        });
+        assert!(Inflight::claim(&set, "solve", 9).is_some(), "panic leaked the claim");
+    }
 }
 
 impl Ctx {
@@ -130,6 +197,10 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
         }
 
         Effect::Triage(id) => {
+            let Some(_busy) = Inflight::claim(&ctx.inflight, "triage", id) else {
+                ctx.say(format!("#{id} triage already running, ignoring re-drive")).await;
+                return;
+            };
             ctx.say(format!("#{id} triage starting")).await;
             ctx.activity.lock().unwrap().insert(id, Vec::new());
             match triage(&ctx, id).await {
@@ -176,6 +247,10 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
         }
 
         Effect::Solve { issue: id, branch, expect_head } => {
+            let Some(_busy) = Inflight::claim(&ctx.inflight, "solve", id) else {
+                ctx.say(format!("#{id} solve already running, ignoring re-drive")).await;
+                return;
+            };
             ctx.say(format!("#{id} solve starting on {branch}")).await;
             ctx.activity.lock().unwrap().insert(id, Vec::new());
             match solve(&ctx, id, &branch, expect_head.as_deref()).await {
@@ -196,6 +271,10 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
         }
 
         Effect::Grade(id) => {
+            let Some(_busy) = Inflight::claim(&ctx.inflight, "grade", id) else {
+                ctx.say(format!("#{id} grade already running, ignoring re-drive")).await;
+                return;
+            };
             ctx.say(format!("#{id} grading plan")).await;
             ctx.activity.lock().unwrap().insert(id, Vec::new());
             match grade(&ctx, id).await {
@@ -220,6 +299,10 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
         }
 
         Effect::Verify { issue: id, branch } => {
+            let Some(_busy) = Inflight::claim(&ctx.inflight, "verify", id) else {
+                ctx.say(format!("#{id} verify already running, ignoring re-drive")).await;
+                return;
+            };
             ctx.say(format!("#{id} verifying {branch}")).await;
             match verify(&ctx, id, &branch).await {
                 Ok((passed, output)) => {
