@@ -187,6 +187,40 @@ fn an_approved_plan_implements_as_commits_on_one_branch() {
     assert!(!effects.is_empty());
 }
 
+/// Rule 3 in the other direction: **removing** a persisted field must not brick a deploy
+/// either. Dropping `Step.pr` with the stack left every live snapshot carrying it, and a
+/// snapshot that fails to load is a daemon that exits on startup.
+#[test]
+fn a_snapshot_from_the_stack_era_still_loads() {
+    const STACKED: &str = r#"{
+      "cursor": 9, "now_ms": 1755357000000, "base_branch": "main",
+      "issues": { "9": {
+        "id": 9, "title": "Watch several repos", "state": "Solving", "verdict": "Hard",
+        "spec_version": 3, "verified_once": true, "plan_approved": true,
+        "pr": null, "head": "sha1", "failures": 0, "inflight_since": 1755356000000,
+        "step": 1,
+        "steps": [
+          { "title": "core keying", "pr": 12 },
+          { "title": "per-repo cursor", "pr": null },
+          { "title": "scope I1", "pr": null }
+        ]
+      }}
+    }"#;
+
+    let w: World = serde_json::from_str(STACKED).expect("a stack-era snapshot must deserialise");
+    assert_eq!(w.issues[&9].steps.len(), 3);
+    assert_eq!(w.issues[&9].steps[0].title, "core keying");
+    assert_eq!(w.issues[&9].step, 1, "it resumes on the step it was on");
+
+    // And `recover` runs check_invariants, which is where a bricked startup shows up.
+    let (recovered, effects) = World::recover(w);
+    assert_eq!(recovered.issues[&9].state, lazyman_core::State::Solving);
+    assert!(
+        effects.iter().any(|e| matches!(e, lazyman_core::Effect::Solve { branch, .. } if branch == "lazyman/9")),
+        "the in-flight step must be re-driven on the one branch, got {effects:?}"
+    );
+}
+
 /// `lazyman go` used to be a one-way door: the only exits from `Solving` were finishing or
 /// quarantining, so stopping meant killing the daemon — and since anything in flight is
 /// re-driven on boot, starting it again resumed the work. `Stop` parks it instead.
