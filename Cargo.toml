@@ -19,3 +19,11 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rusqlite = { version = "0.40", features = ["bundled"] }
+
+# Seven and eight, and CLAUDE.md rule 6 wants the reason written down: a terminal UI is
+# not something to hand-roll over raw ANSI escapes. `ratatui` is the de-facto standard for
+# them and `crossterm` is its backend. Both are used only by the `tui` subcommand — the
+# daemon does not link them at runtime in any meaningful sense, and neither goes anywhere
+# near `crates/core`.
+ratatui = "0.30"
+crossterm = "0.29"

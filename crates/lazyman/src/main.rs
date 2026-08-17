@@ -10,6 +10,8 @@
 //! lazyman check 43         CI gate: criteria ticked, and a HARD plan approved
 //! lazyman chat 43 "..."    argue with the change; lazyman revises and re-verifies
 //! lazyman go 43            start implementing an approved plan
+//! lazyman status            the queue, and what needs a human
+//! lazyman tui               the same, live, with keys
 //! ```
 
 use std::env;
@@ -24,6 +26,7 @@ mod forge;
 mod git;
 mod model;
 mod store;
+mod tui;
 mod web;
 
 use daemon::Ctx;
@@ -55,6 +58,14 @@ async fn main() -> R<()> {
             return Err("say what you want changed: lazyman chat 43 \"use the existing helper\"".into());
         }
         return chat(issue, &message).await;
+    }
+
+    if args.first().map(String::as_str) == Some("status") {
+        return status().await;
+    }
+
+    if args.first().map(String::as_str) == Some("tui") {
+        return tui::run().await;
     }
 
     if args.first().map(String::as_str) == Some("go") {
@@ -235,6 +246,90 @@ async fn chat(issue: u64, message: &str) -> R<()> {
     follow(&http, &base, issue).await
 }
 
+/// The queue, and — the part that matters — what is waiting on a person.
+///
+/// A dashboard you have to remember to open is a dashboard nobody opens. This is the same
+/// data in the terminal, ending with the only line most days need.
+async fn status() -> R<()> {
+    let base = env_or("LAZYMAN_URL", "http://localhost:8080");
+    let v: serde_json::Value = reqwest::Client::new()
+        .get(format!("{base}/api/state"))
+        .send()
+        .await
+        .map_err(|e| format!("could not reach lazyman at {base}: {e}"))?
+        .json()
+        .await?;
+
+    let world = &v["world"];
+    println!(
+        "{} · cursor {}{}\n",
+        v["forge"].as_str().unwrap_or("?").to_lowercase(),
+        world["cursor"],
+        if v["editing"].as_bool() == Some(true) { " · editing on" } else { "" }
+    );
+
+    let mut issues: Vec<&serde_json::Value> =
+        world["issues"].as_object().map(|m| m.values().collect()).unwrap_or_default();
+    if issues.is_empty() {
+        println!("  nothing yet");
+        return Ok(());
+    }
+    issues.sort_by_key(|i| i["id"].as_u64().unwrap_or(0));
+
+    let mut waiting: Vec<String> = Vec::new();
+    for i in &issues {
+        let id = i["id"].as_u64().unwrap_or(0);
+        let state = i["state"].as_str().unwrap_or("?");
+        let steps = i["steps"].as_array().map(|a| a.len()).unwrap_or(0);
+
+        // A stacked issue's progress is "how many steps have PRs", not one number.
+        let pr = if steps > 1 {
+            let open = i["steps"].as_array().unwrap().iter().filter(|s| !s["pr"].is_null()).count();
+            format!("{open}/{steps} steps")
+        } else if let Some(n) = i["pr"].as_u64() {
+            format!("PR #{n}")
+        } else {
+            "—".into()
+        };
+
+        let note = match state {
+            "AwaitingClient" => "answer the questions",
+            "AwaitingPlan" => "needs a plan",
+            "PlanOk" => "ready — `lazyman go`",
+            "VerifyFailed" => "checks failed",
+            "Quarantined" => "gave up — release with `lazyman chat`",
+            _ => "",
+        };
+        if !note.is_empty() {
+            waiting.push(format!("#{id} ({note})"));
+        }
+
+        println!(
+            "  #{:<5} {:<15} {:<8} {:<12} v{}{}",
+            id,
+            state,
+            i["verdict"].as_str().unwrap_or("—"),
+            pr,
+            i["spec_version"],
+            if i["state"].as_str().is_some_and(|s| {
+                matches!(s, "Triaging" | "Solving" | "Verifying" | "Grading")
+            }) {
+                "  ← running"
+            } else {
+                ""
+            }
+        );
+    }
+
+    println!();
+    if waiting.is_empty() {
+        println!("Nothing needs you.");
+    } else {
+        println!("{} need you: {}", waiting.len(), waiting.join(", "));
+    }
+    Ok(())
+}
+
 /// Start implementing an approved plan, and watch it go.
 async fn go(issue: u64) -> R<()> {
     let (http, base, token, who) = client()?;
@@ -263,7 +358,7 @@ async fn go(issue: u64) -> R<()> {
     follow(&http, &base, issue).await
 }
 
-fn client() -> R<(reqwest::Client, String, String, String)> {
+pub(crate) fn client() -> R<(reqwest::Client, String, String, String)> {
     let base = env_or("LAZYMAN_URL", "http://localhost:8080");
     let token = env::var("LAZYMAN_DASHBOARD_TOKEN")
         .map_err(|_| "LAZYMAN_DASHBOARD_TOKEN is required — the same one the dashboard uses")?;
