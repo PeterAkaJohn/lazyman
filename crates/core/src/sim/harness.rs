@@ -152,7 +152,12 @@ impl Sim {
                 }
             }
 
-            Effect::Solve { issue: id, .. } => {
+            Effect::Solve { issue: id, branch, .. } => {
+                // Deliberately the branch the effect carried, not one recomputed from
+                // the world: a real shell only has the effect, and the whole point of
+                // carrying it is that the shell cannot guess wrong. Recomputing here
+                // would leave a shell that guesses `lazyman/{id}` passing the sim.
+                assert_eq!(branch, w.issues[&id].branch(), "Solve carried the wrong branch");
                 if rng.chance(P_OP_FAIL) {
                     Some(Event::OpFailed { issue: id, what: "solve".into() })
                 } else if rng.chance(P_SOLVE_EMPTY) {
@@ -160,7 +165,7 @@ impl Sim {
                 } else {
                     self.next_sha += 1;
                     let sha = format!("sha{}", self.next_sha);
-                    self.branches.insert(w.issues[&id].branch(), sha.clone());
+                    self.branches.insert(branch, sha.clone());
                     Some(Event::SolveDone { issue: id, head: Some(sha) })
                 }
             }
@@ -186,11 +191,16 @@ impl Sim {
                 }
             }
 
-            Effect::Verify(id) => Some(Event::VerifyDone {
-                issue: id,
-                passed: !rng.chance(P_VERIFY_FAIL),
-                output: "exit 101".into(),
-            }),
+            Effect::Verify { issue: id, branch } => {
+                // Same reason as Solve: verification reads the pushed branch, and a
+                // shell that reads the wrong one verifies a different step's code.
+                assert_eq!(branch, w.issues[&id].branch(), "Verify carried the wrong branch");
+                Some(Event::VerifyDone {
+                    issue: id,
+                    passed: !rng.chance(P_VERIFY_FAIL),
+                    output: "exit 101".into(),
+                })
+            }
 
             Effect::PostComment { issue, idem, .. } => {
                 // Models the shell scanning for `<!-- lazyman:idem:... -->` before posting.

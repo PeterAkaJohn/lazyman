@@ -9,7 +9,9 @@ the repo, classifies the issue, writes a spec, makes the change, runs the spec's
 checks, and opens a pull request — but only if those checks pass. Unclear issues get
 questions instead; hard ones get parked for a plan.
 
-Verified live against Gitea 1.24.7, in the container, at roughly $1 an issue.
+Verified live against Gitea 1.24.7, in the container, at roughly one Claude Code session
+per issue — about $1 of model work at API list prices, which is what the CLI reports
+whether or not you are billed that way.
 
 **[How to use it →](docs/USING.md)** — connecting it to a GitHub repository, tokens,
 running the daemon, the CI gate, and what to do when something looks wrong.

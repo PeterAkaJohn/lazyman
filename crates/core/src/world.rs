@@ -224,8 +224,13 @@ pub enum Effect {
     /// `expect_head` is the commit lazyman last wrote on this branch, and the shell
     /// force-pushes only against it (I5). Carried on the effect rather than looked up
     /// by the shell, so the decision stays in the core.
-    Solve { issue: IssueId, expect_head: Option<Sha> },
-    Verify(IssueId),
+    ///
+    /// `branch` is carried for the same reason, and it is not decoration: for a stacked
+    /// plan it is `lazyman/{id}-{step}`, which the shell has no way to derive without
+    /// re-implementing `Issue::branch()` — and a shell that guesses `lazyman/{id}`
+    /// silently collapses every step of a stack onto one branch.
+    Solve { issue: IssueId, branch: String, expect_head: Option<Sha> },
+    Verify { issue: IssueId, branch: String },
     /// Judge a developer's plan against the code. Never writes anything.
     Grade(IssueId),
     PostComment { issue: IssueId, body: String, idem: String },
@@ -237,8 +242,9 @@ pub enum Effect {
 impl Effect {
     pub fn issue(&self) -> IssueId {
         match self {
-            Effect::Triage(i) | Effect::Verify(i) | Effect::Grade(i) => *i,
+            Effect::Triage(i) | Effect::Grade(i) => *i,
             Effect::Solve { issue, .. }
+            | Effect::Verify { issue, .. }
             | Effect::PostComment { issue, .. }
             | Effect::OpenPr { issue, .. }
             | Effect::Push { issue, .. } => *issue,
@@ -356,7 +362,11 @@ impl World {
         assert!(iss.state.is_inflight(), "drive() on a settled issue {id}");
         vec![match iss.state {
             State::Triaging => Effect::Triage(id),
-            State::Solving => Effect::Solve { issue: id, expect_head: iss.head.clone() },
+            State::Solving => Effect::Solve {
+                issue: id,
+                branch: iss.branch(),
+                expect_head: iss.head.clone(),
+            },
             State::Verifying => {
                 // I2 in the making: verification precedes the PR, never follows it —
                 // and it must be THIS commit that passed, not merely a previous one.
@@ -368,7 +378,7 @@ impl World {
                         title: iss.title.clone(),
                     }
                 } else {
-                    Effect::Verify(id)
+                    Effect::Verify { issue: id, branch: iss.branch() }
                 }
             }
             State::Grading => Effect::Grade(id),

@@ -86,7 +86,7 @@ fn a_second_solve_must_be_verified_again() {
     let effects = w.step(Event::SolveDone { issue: 1, head: Some("bbb".into()) });
 
     assert!(
-        effects.iter().any(|e| matches!(e, Effect::Verify(1))),
+        effects.iter().any(|e| matches!(e, Effect::Verify { issue: 1, .. })),
         "a new commit must be verified again, got {effects:?}"
     );
     assert!(
@@ -115,7 +115,7 @@ fn an_open_pr_from_the_boolean_era_reverifies_instead_of_panicking() {
     assert_eq!(recovered.issues[&4].state, lazyman_core::State::Verifying);
     assert_eq!(recovered.issues[&4].pr, Some(8), "the PR must not be forgotten");
     assert!(
-        effects.iter().any(|e| matches!(e, lazyman_core::Effect::Verify(4))),
+        effects.iter().any(|e| matches!(e, lazyman_core::Effect::Verify { issue: 4, .. })),
         "it must be re-verified, got {effects:?}"
     );
 }
@@ -146,11 +146,19 @@ fn an_approved_plan_implements_as_a_stack() {
     let mut effects = w.step(Event::GoAhead(9));
 
     for step in 1..=3 {
-        assert!(
-            effects.iter().any(|e| matches!(e, Effect::Solve { .. })),
-            "step {step} should solve, got {effects:?}"
-        );
-        assert_eq!(w.issues[&9].branch(), format!("lazyman/9-{step}"));
+        // The branch as carried on the effect, not as recomputed from the world. The
+        // shell has only the effect, and asserting the world's `branch()` here is what
+        // let a shell that derived `lazyman/{id}` itself ship: every step of the stack
+        // checked out one branch, so steps 2..n silently overwrote step 1.
+        let solving = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Solve { branch, .. } => Some(branch.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("step {step} should solve, got {effects:?}"));
+        assert_eq!(solving, format!("lazyman/9-{step}"), "Solve carried the wrong branch");
+        assert_eq!(w.issues[&9].branch(), solving);
 
         w.step(Event::SolveDone { issue: 9, head: Some(format!("sha{step}")) });
         effects = w.step(Event::VerifyDone { issue: 9, passed: true, output: String::new() });

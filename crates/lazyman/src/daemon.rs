@@ -175,10 +175,10 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
             }
         }
 
-        Effect::Solve { issue: id, expect_head } => {
-            ctx.say(format!("#{id} solve starting")).await;
+        Effect::Solve { issue: id, branch, expect_head } => {
+            ctx.say(format!("#{id} solve starting on {branch}")).await;
             ctx.activity.lock().unwrap().insert(id, Vec::new());
-            match solve(&ctx, id, expect_head.as_deref()).await {
+            match solve(&ctx, id, &branch, expect_head.as_deref()).await {
                 Ok((head, cost)) => {
                     match &head {
                         Some(sha) => {
@@ -219,9 +219,9 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
             }
         }
 
-        Effect::Verify(id) => {
-            ctx.say(format!("#{id} verifying")).await;
-            match verify(&ctx, id).await {
+        Effect::Verify { issue: id, branch } => {
+            ctx.say(format!("#{id} verifying {branch}")).await;
+            match verify(&ctx, id, &branch).await {
                 Ok((passed, output)) => {
                     ctx.say(format!("#{id} verify {}", if passed { "passed" } else { "FAILED" })).await;
                     let _ = ctx.tx.send(Event::VerifyDone { issue: id, passed, output });
@@ -252,7 +252,12 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
 
 /// Branch, let the model make the change, commit, push. Returns the new commit, or
 /// `None` if the model changed nothing — an empty diff is a failed solve, not an empty PR.
-async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<(Option<String>, f64)> {
+async fn solve(
+    ctx: &Arc<Ctx>,
+    id: u64,
+    branch: &str,
+    expect_head: Option<&str>,
+) -> R<(Option<String>, f64)> {
     let _hold = ctx.workspace.lock().await;
     ctx.git.refresh().await?;
 
@@ -261,8 +266,7 @@ async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<(Option<
         .get(&format!("spec:{id}"))?
         .ok_or("no spec on file — triage has to run before solve")?;
 
-    let branch = format!("lazyman/{id}");
-    ctx.git.checkout_branch(&branch).await?;
+    ctx.git.checkout_branch(branch).await?;
 
     // The spec goes into the branch so it lands in the PR diff, where a reviewer can
     // check the code against the contract it was written to.
@@ -331,7 +335,7 @@ async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<(Option<
         return Ok((None, session.cost_usd));
     }
     let sha = ctx.git.commit_all(&format!("#{id}: {}", issue.title)).await?;
-    ctx.git.push(&branch, expect_head).await?;
+    ctx.git.push(branch, expect_head).await?;
 
     // The PR is opened later, by a separate effect, so the body has to outlive this step.
     ctx.store.put(&format!("pr:{id}"), session.text.trim())?;
@@ -431,7 +435,7 @@ fn parse_verdict(text: &str) -> R<(bool, String)> {
 ///
 /// I2 lives on the other side of this: a false here means no pull request is opened at
 /// all, so this is the only thing standing between a broken change and a review queue.
-async fn verify(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String)> {
+async fn verify(ctx: &Arc<Ctx>, id: u64, branch: &str) -> R<(bool, String)> {
     let _hold = ctx.workspace.lock().await;
 
     let spec_md = ctx.store.get(&format!("spec:{id}"))?.ok_or("no spec on file")?;
@@ -439,7 +443,7 @@ async fn verify(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String)> {
 
     // Not the working tree: after a restart, what is checked out and what was pushed
     // are not the same thing, and only the pushed commit is what a reviewer would see.
-    ctx.git.checkout_remote(&format!("lazyman/{id}")).await?;
+    ctx.git.checkout_remote(branch).await?;
 
     if spec.verify.is_empty() {
         // A spec with nothing runnable can still be legitimate — a docs change has no

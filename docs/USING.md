@@ -258,8 +258,11 @@ Confirm that on yours before trusting it: `EASY` vs not-`EASY` is what decides w
 machine writes code unattended, and a classifier that is right on average but unstable
 per-run is not safe to automate on.
 
-Budget roughly $0.50–1.00 an issue: triage is a full Claude Code session exploring the
-repository, not a cheap classification.
+Expect roughly $0.50–1.00 an issue: triage is a full Claude Code session exploring the
+repository, not a cheap classification. That figure is `total_cost_usd` as the Claude Code
+CLI reports it — API list price for the tokens the session used. On a subscription plan it
+is a measure of model work, not a bill; read it as *this issue was twice the work of that
+one*. On an API key it is what it says.
 
 ---
 
