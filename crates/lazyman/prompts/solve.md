@@ -42,6 +42,11 @@ written from the same repo, but it is a plan, not a measurement — if the code 
 with it, the code is right and you should say so in your final message rather than
 forcing the plan through.
 
+**Stay inside the spec's `## Scope`.** A pull request that touches a file outside it
+fails CI, so leaving scope does not produce a reviewable change — it produces a red build.
+If the work genuinely cannot be done within it, stop and say which path you need and why,
+rather than reaching outside and hoping.
+
 **Make the smallest change that satisfies every criterion, and nothing more.** No
 refactoring you were not asked for, no tidying adjacent code, no speculative
 abstractions, no new dependencies. Someone reviews this diff by hand; every line you add

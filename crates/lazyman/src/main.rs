@@ -346,6 +346,30 @@ async fn check(issue: u64) -> R<()> {
         }
     }
 
+    // Scope, enforced. In the prompt it is a suggestion; here it is a failing build.
+    if !spec.scope.is_empty() {
+        match changed_files() {
+            Ok(changed) => {
+                let out = spec.outside_scope(&changed);
+                if !out.is_empty() {
+                    problems.push(format!(
+                        "{} file(s) changed outside the spec's Scope: {}",
+                        out.len(),
+                        out.iter().take(6).map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                    ));
+                    problems.push(
+                        "If the change genuinely needs them, widen `## Scope` — that is a \
+                         decision about the spec, not something to work around."
+                            .into(),
+                    );
+                }
+            }
+            // Not fatal: `check` also runs by hand outside a CI checkout, where there is
+            // no base branch to diff against. Say so rather than pretending it passed.
+            Err(e) => println!("lazyman: scope not checked ({e})"),
+        }
+    }
+
     if spec.verdict == Some(lazyman_core::Verdict::Hard) {
         let kind = match env_or("LAZYMAN_FORGE", "github").to_ascii_lowercase().as_str() {
             "gitea" => Kind::Gitea,
@@ -381,6 +405,24 @@ async fn check(issue: u64) -> R<()> {
     }
     eprintln!("\nSpec: {path}");
     Err(format!("{} unmet requirement(s)", problems.len()).into())
+}
+
+/// Files this branch changed relative to the base.
+///
+/// `origin/$BASE...HEAD` — three dots, so it is the changes on this branch rather than
+/// every difference from a base that has moved on since. For a stacked pull request the
+/// base is the step below, which is exactly right: each step is judged on its own diff.
+fn changed_files() -> R<Vec<String>> {
+    let base = env_or("LAZYMAN_BASE_BRANCH", "main");
+    let range = format!("origin/{base}...HEAD");
+    let out = std::process::Command::new("git")
+        .args(["diff", "--name-only", &range])
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git diff {range}: {}", String::from_utf8_lossy(&out.stderr).trim()).into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
 }
 
 /// The kind out of a `<!-- lazyman:{kind}:{hash} -->` marker, for plan markers only.

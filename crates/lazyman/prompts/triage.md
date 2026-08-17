@@ -71,12 +71,22 @@ know, say plainly that you do not know and what is missing.
 <commands that prove it works — real commands from this repo, not invented ones>
 ```
 
+## Scope
+- paths/the/change/may/touch/
+- one/specific/file.rs
+
 ## Manual verify
 1. Steps a human follows for whatever the commands above cannot cover
 ```
 
 For UNCLEAR, `## Done when` holds the criteria that *would* apply once the questions are
 answered, and `## Problem` states what is missing.
+
+`## Scope` is **enforced**: a pull request that changes a file outside it fails CI. List
+the directories and files this change should touch, from having actually looked — a
+directory entry covers everything beneath it, and there are no globs. Too narrow is
+recoverable (someone widens it and says why); too wide is the same as having none, which
+is how a small change quietly grows. Leave it out only if you genuinely cannot tell.
 
 `## Verify` is a **shell script**, run as one block under `set -ex` from the repo root.
 Comments, `\` continuations, `if` and loops are all fine. It must exit non-zero when the

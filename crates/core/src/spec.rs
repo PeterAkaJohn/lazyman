@@ -30,6 +30,13 @@ pub struct Spec {
     pub verify: Vec<String>,
     /// For what automation cannot check. Printed for the human reviewer.
     pub manual: Vec<String>,
+    /// Paths the change is allowed to touch. Empty means unconstrained.
+    ///
+    /// A rule, not advice: `lazyman check` fails a pull request that touches anything
+    /// outside it. In the prompt alone this would be a suggestion, and the whole premise
+    /// of this project is that suggestions do not hold.
+    #[serde(default)]
+    pub scope: Vec<String>,
 }
 
 #[derive(PartialEq)]
@@ -39,6 +46,7 @@ enum Sec {
     Criteria,
     Verify,
     Manual,
+    Scope,
 }
 
 impl Spec {
@@ -70,6 +78,7 @@ impl Spec {
                     "done when" => Sec::Criteria,
                     "verify" => Sec::Verify,
                     "manual verify" => Sec::Manual,
+                    "scope" => Sec::Scope,
                     _ => Sec::None,
                 };
                 continue;
@@ -129,6 +138,14 @@ impl Spec {
                         s.manual.push(rest.trim().to_string());
                     }
                 }
+                Sec::Scope => {
+                    if let Some(path) = t.strip_prefix("- ") {
+                        let path = path.trim().trim_matches('`');
+                        if !path.is_empty() {
+                            s.scope.push(path.to_string());
+                        }
+                    }
+                }
                 Sec::Verify | Sec::None => {}
             }
         }
@@ -163,7 +180,14 @@ impl Spec {
             o.push_str(c);
             o.push('\n');
         }
-        o.push_str("```\n\n## Manual verify\n");
+        o.push_str("```\n");
+        if !self.scope.is_empty() {
+            o.push_str("\n## Scope\n");
+            for path in &self.scope {
+                o.push_str(&format!("- {path}\n"));
+            }
+        }
+        o.push_str("\n## Manual verify\n");
         for (i, m) in self.manual.iter().enumerate() {
             o.push_str(&format!("{}. {}\n", i + 1, m));
         }
@@ -173,6 +197,31 @@ impl Spec {
     /// CI gate: every criterion ticked. The teeth behind the checklist.
     pub fn complete(&self) -> bool {
         self.criteria.iter().all(|(done, _)| *done)
+    }
+
+    /// Files the change touched that the spec did not allow it to.
+    ///
+    /// Matching is deliberately dull — exact path, or anything beneath a directory entry.
+    /// No globs: a scope a reviewer cannot evaluate by eye is not a scope, and `src/**/*.rs`
+    /// invites arguments about what it covers.
+    ///
+    /// lazyman's own spec file is always allowed: it commits that itself, and it would
+    /// otherwise be the first thing to fall outside every scope ever written.
+    pub fn outside_scope<'a>(&self, changed: &'a [String]) -> Vec<&'a String> {
+        if self.scope.is_empty() {
+            return Vec::new();
+        }
+        let own = format!(".lazyman/{}.md", self.issue);
+        changed
+            .iter()
+            .filter(|path| {
+                **path != own
+                    && !self.scope.iter().any(|entry| {
+                        let e = entry.trim_end_matches('/');
+                        *path == e || path.starts_with(&format!("{e}/"))
+                    })
+            })
+            .collect()
     }
 }
 
@@ -223,7 +272,46 @@ mod tests {
             ],
             verify: vec!["cargo test invoice_export".into(), "cargo clippy -- -D warnings".into()],
             manual: vec!["Open a list with >1 page".into(), "Export, check the row count".into()],
+            scope: vec!["src/invoices/".into(), "src/export.rs".into()],
         }
+    }
+
+    #[test]
+    fn scope_matches_files_and_directories() {
+        let s = Spec::parse(
+            "# 43: t\n\n## Done when\n- [ ] a\n\n## Scope\n- `crates/core/src/`\n- crates/lazyman/src/git.rs\n",
+        );
+        assert_eq!(s.scope, ["crates/core/src/", "crates/lazyman/src/git.rs"]);
+
+        let changed: Vec<String> = [
+            "crates/core/src/world.rs",     // under a directory entry
+            "crates/lazyman/src/git.rs",    // exact file
+            ".lazyman/43.md",               // lazyman's own spec, always allowed
+            "crates/lazyman/src/web.rs",    // NOT in scope
+            "Cargo.toml",                   // NOT in scope
+        ]
+        .map(String::from)
+        .to_vec();
+
+        let out = s.outside_scope(&changed);
+        assert_eq!(out, ["crates/lazyman/src/web.rs", "Cargo.toml"], "wrong files flagged");
+    }
+
+    #[test]
+    fn an_empty_scope_constrains_nothing() {
+        let s = Spec::parse("# 43: t\n\n## Done when\n- [ ] a\n");
+        assert!(s.outside_scope(&["anything.rs".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn a_directory_entry_does_not_match_a_sibling_prefix() {
+        // `crates/core` must not swallow `crates/core-extras/`.
+        let s = Spec::parse("# 1: t\n\n## Scope\n- crates/core\n");
+        assert_eq!(
+            s.outside_scope(&["crates/core-extras/x.rs".to_string()]),
+            ["crates/core-extras/x.rs"]
+        );
+        assert!(s.outside_scope(&["crates/core/x.rs".to_string()]).is_empty());
     }
 
     #[test]
