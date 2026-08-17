@@ -98,6 +98,11 @@ cp ~/.claude/.credentials.json /srv/lazyman/claude/
 chmod 600 /srv/lazyman/claude/.credentials.json
 ```
 
+This is a **seed**, not a permanent copy: the container refreshes the session itself into
+that directory, which is why it is mounted writable. But if the daemon is stopped long
+enough for the session to expire it cannot refresh, and every triage then fails with
+`OAuth session expired`. Re-run the copy above and restart.
+
 Only that file. Not `settings.json`, not hooks, not plugins — `LAZYMAN_CLAUDE_CONFIG_DIR`
 points the CLI at this directory precisely so that a triage verdict cannot depend on what
 the operator happens to have configured on their machine. This is not hypothetical: the
@@ -273,6 +278,10 @@ daemon — their idempotency markers do not agree with each other.
 
 **"Editing is disabled".** `LAZYMAN_DASHBOARD_TOKEN` is not set. That is the safe default:
 an unconfigured deployment does not let anyone rewrite the requirements.
+
+**Every triage fails with `claude exited 1` and no message.** Its login expired. Run
+`claude` on the host, re-copy `.credentials.json` into `LAZYMAN_CLAUDE_CONFIG_DIR`, restart,
+and release the affected issues with `lazyman chat`.
 
 **An issue is stuck in `Quarantined`.** It failed three times. Read the comment, fix the
 cause, then `lazyman chat <issue> "..."` to release it.

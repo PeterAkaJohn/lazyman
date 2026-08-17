@@ -84,8 +84,8 @@ a Node or Python repo and that stage changes.
 
 ## The HARD path
 
-An issue triage judges HARD never reaches the machine. A developer replies with their
-approach, and Claude grades it against the actual code:
+An issue triage judges HARD does not start until someone has thought it through. A
+developer replies with their approach, and Claude grades it against the actual code:
 
 ```
 issue #9 "Watch several repos from one daemon"

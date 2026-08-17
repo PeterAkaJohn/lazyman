@@ -126,6 +126,17 @@ impl Model {
                         .take(4)
                         .collect::<Vec<_>>()
                         .join(" | ");
+                    // Some failures — an expired OAuth session among them — are reported
+                    // to the terminal rather than to either pipe, so the tail can come
+                    // back empty. Say what to check instead of just the exit code.
+                    if tail.trim().is_empty() {
+                        return Err(format!(
+                            "claude exited {status} with no message. Most likely its login \
+                             expired: run `claude` on the host and re-copy \
+                             .credentials.json into LAZYMAN_CLAUDE_CONFIG_DIR."
+                        )
+                        .into());
+                    }
                     return Err(format!("claude exited {status}: {tail}").into());
                 }
                 Ok(s)
