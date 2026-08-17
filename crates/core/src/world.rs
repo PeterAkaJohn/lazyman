@@ -30,9 +30,11 @@ pub enum State {
     AwaitingClient,
     AwaitingPlan,
     Grading,
-    /// The plan passed. lazyman does NOT implement HARD issues — a developer does.
-    /// This state means "a human may now start", and the CI check enforces the criteria
-    /// when their PR arrives.
+    /// The plan passed. Ready to implement, not running: a human says go.
+    ///
+    /// Approving a plan must not silently launch hours of unattended work on a 13-day
+    /// change, and the person who approves is often not the person who wants it started
+    /// now. `Event::GoAhead` is the only way out of here into work.
     PlanOk,
     Solving,
     Verifying,
@@ -59,11 +61,12 @@ impl State {
             Triaging => matches!(next, AwaitingClient | AwaitingPlan | Solving | Triaging),
             AwaitingClient => next == Triaging,
             AwaitingPlan => next == Grading,
-            // Never Solving: approving a plan unblocks a developer, it does not hand
-            // the work to the machine. HARD means a person does it.
+            // Still never straight to Solving: grading decides whether the plan holds,
+            // and a separate human decision starts the work.
             Grading => matches!(next, AwaitingPlan | PlanOk),
-            // A requirements edit invalidates an approved plan.
-            PlanOk => next == AwaitingPlan,
+            // GoAhead starts the implementation; a requirements edit invalidates the
+            // approval instead.
+            PlanOk => matches!(next, Solving | AwaitingPlan),
             Solving => matches!(next, Verifying | VerifyFailed | Solving),
             // Verifying -> Solving: a requirements edit landed mid-verification, so the
             // work has to be redone against the new spec.
@@ -127,11 +130,58 @@ pub struct Issue {
     /// second attempt must get its own feedback.
     #[serde(default)]
     pub plan_round: u32,
+    /// A grader approved this issue's plan. Without it, I12 could not tell "the machine is
+    /// writing code for a hard problem someone thought through" from "the machine is
+    /// writing code for a hard problem nobody looked at".
+    #[serde(default)]
+    pub plan_approved: bool,
+    /// The approved plan's steps, in order. Empty for EASY issues, which are one implicit
+    /// step and keep the unstacked branch name.
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    /// Which step is being worked on. Indexes `steps` when it is non-empty.
+    #[serde(default)]
+    pub step: usize,
+}
+
+/// One step of an approved plan, and the pull request that implements it.
+///
+/// A HARD change is too big for one diff — the plan approved for issue #9 was 13 days
+/// across 8 steps — so each step gets its own branch and its own PR, based on the branch
+/// below it. That chain *is* a stacked pull request on GitHub, and works as plain
+/// base-branch PRs on Gitea.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    pub title: String,
+    #[serde(default)]
+    pub pr: Option<u64>,
 }
 
 impl Issue {
+    /// `lazyman/43` for a single-step issue, `lazyman/43-2` for step 2 of a stack.
+    ///
+    /// Unstacked issues keep the old name deliberately: existing branches, existing PRs
+    /// and the idempotency that rests on them all keep working.
     pub fn branch(&self) -> String {
-        format!("lazyman/{}", self.id)
+        if self.steps.is_empty() {
+            format!("lazyman/{}", self.id)
+        } else {
+            format!("lazyman/{}-{}", self.id, self.step + 1)
+        }
+    }
+
+    /// What this step's PR is opened against: the base branch for the first step, the
+    /// step below for every other. This is the whole mechanic of a stack.
+    pub fn base_of(&self, base_branch: &str) -> String {
+        if self.steps.is_empty() || self.step == 0 {
+            base_branch.to_string()
+        } else {
+            format!("lazyman/{}-{}", self.id, self.step)
+        }
+    }
+
+    pub fn stacked(&self) -> bool {
+        !self.steps.is_empty()
     }
 }
 
@@ -145,11 +195,23 @@ pub enum Event {
     /// A developer pushed back via `lazyman chat`. Their words are already stored by the
     /// shell; this only says that work should resume.
     ChatRequested(IssueId),
-    GradeDone { issue: IssueId, passed: bool, message: String },
+    GradeDone {
+        issue: IssueId,
+        passed: bool,
+        message: String,
+        /// The plan's steps, in order. Only meaningful when `passed`; each becomes one
+        /// branch and one pull request in the stack.
+        steps: Vec<String>,
+    },
+    /// A human said to start implementing an approved plan.
+    GoAhead(IssueId),
     TriageDone { issue: IssueId, verdict: Verdict, message: String },
     SolveDone { issue: IssueId, head: Option<Sha> },
     VerifyDone { issue: IssueId, passed: bool, output: String },
-    PrOpened { issue: IssueId, pr: u64 },
+    /// `branch` is what the pull request was opened FOR. Without it a redelivered event
+    /// from an earlier step of a stack cannot be told from this step's, and it gets
+    /// recorded against the wrong step — the fuzzer found exactly that.
+    PrOpened { issue: IssueId, pr: u64, branch: String },
     SpecEdited { issue: IssueId, version: u32 },
     OpFailed { issue: IssueId, what: String },
 }
@@ -257,6 +319,22 @@ impl World {
         (w, out)
     }
 
+    /// Clear everything that belongs to one attempt at one branch.
+    ///
+    /// Called whenever `Issue::branch()` is about to change shape — a re-triage that turns
+    /// a stack back into a single branch, or an approval that turns a single branch into a
+    /// stack. Without it, `pr` survives from a branch we no longer build and the next PR
+    /// on the new branch looks like a second PR for the issue (I1).
+    ///
+    /// `verified_once` deliberately survives: it records that this issue ever earned a
+    /// pull request, which stays true.
+    fn reset_attempt(&mut self, id: IssueId) {
+        let iss = self.issues.get_mut(&id).unwrap();
+        iss.pr = None;
+        iss.head = None;
+        iss.verified_head = None;
+    }
+
     fn set_state(&mut self, id: IssueId, next: State) {
         let cur = self.issues[&id].state;
         assert!(
@@ -286,7 +364,7 @@ impl World {
                     Effect::OpenPr {
                         issue: id,
                         head: iss.branch(),
-                        base: self.base_branch.clone(),
+                        base: iss.base_of(&self.base_branch),
                         title: iss.title.clone(),
                     }
                 } else {
@@ -397,6 +475,9 @@ impl World {
                         inflight_since: self.now_ms,
                         triage_round: 0,
                         plan_round: 0,
+                        plan_approved: false,
+                        steps: Vec::new(),
+                        step: 0,
                     },
                 );
                 self.set_state(id, State::Triaging);
@@ -409,7 +490,17 @@ impl World {
                 if !self.alive(id, State::Triaging) {
                     return Vec::new();
                 }
-                self.issues.get_mut(&id).unwrap().verdict = Some(verdict);
+                {
+                    let iss = self.issues.get_mut(&id).unwrap();
+                    iss.verdict = Some(verdict);
+                    // A fresh verdict supersedes any earlier plan and its stack.
+                    if !iss.steps.is_empty() || iss.plan_approved {
+                        iss.steps.clear();
+                        iss.step = 0;
+                        iss.plan_approved = false;
+                        self.reset_attempt(id);
+                    }
+                }
                 let mut out = match verdict {
                     Verdict::Easy => {
                         self.set_state(id, State::Solving);
@@ -480,11 +571,23 @@ impl World {
                 }
             }
 
-            Event::GradeDone { issue: id, passed, message } => {
+            Event::GradeDone { issue: id, passed, message, steps } => {
                 if !self.alive(id, State::Grading) {
                     return Vec::new();
                 }
                 if passed {
+                    // The branch shape is about to change, so nothing from a previous
+                    // attempt carries over.
+                    self.reset_attempt(id);
+                    let iss = self.issues.get_mut(&id).unwrap();
+                    iss.plan_approved = true;
+                    iss.step = 0;
+                    // A plan with no extractable steps is still approved; it just
+                    // implements as one branch rather than a stack.
+                    iss.steps = steps.into_iter().map(|title| Step { title, pr: None }).collect();
+                    if iss.steps.len() > 1 {
+                        sometimes!("approved plan has several steps");
+                    }
                     self.set_state(id, State::PlanOk);
                     vec![self.comment(id, "plan-approved", message), Effect::Persist]
                 } else {
@@ -492,6 +595,17 @@ impl World {
                     self.set_state(id, State::AwaitingPlan);
                     vec![self.comment(id, "plan-revise", message), Effect::Persist]
                 }
+            }
+
+            Event::GoAhead(id) => {
+                if self.issues.get(&id).map(|i| i.state) != Some(State::PlanOk) {
+                    return Vec::new();
+                }
+                sometimes!("approved plan sent to implementation");
+                self.set_state(id, State::Solving);
+                let mut out = self.drive(id);
+                out.push(Effect::Persist);
+                out
             }
 
             Event::SolveDone { issue: id, head } => {
@@ -542,12 +656,19 @@ impl World {
                 }
             }
 
-            Event::PrOpened { issue: id, pr } => {
+            Event::PrOpened { issue: id, pr, branch } => {
                 let Some(iss) = self.issues.get(&id) else { return Vec::new() };
                 if iss.state == State::Quarantined {
                     return Vec::new();
                 }
-                // I1: at most one PR, ever. Re-delivery of the same id is fine; a
+                // Attribution, not inference: if this is not the branch the current step
+                // is building, the event is a redelivery from an earlier step and its PR
+                // is already recorded there. Writing it here would put one pull request on
+                // two steps, or a PR on a step with no commit at all.
+                if branch != iss.branch() || iss.head.is_none() {
+                    return Vec::new();
+                }
+                // I1: at most one PR per step. Re-delivery of the same id is fine; a
                 // different one means we opened two, which is the bug this guards.
                 if let Some(existing) = iss.pr {
                     assert_eq!(existing, pr, "I1: second PR {pr} opened for issue {id}");
@@ -567,10 +688,38 @@ impl World {
 
                 // Record the number even when the event is stale — losing track of a PR
                 // that exists at the forge is how a second one gets opened.
-                self.issues.get_mut(&id).unwrap().pr = Some(pr);
-                if settled {
-                    self.set_state(id, State::PrOpen);
+                let iss = self.issues.get_mut(&id).unwrap();
+                iss.pr = Some(pr);
+                if !settled {
+                    return vec![Effect::Persist];
                 }
+
+                // Record this step, then start the next one on top of it. The next PR's
+                // base is this step's branch, which is what makes the chain a stack.
+                let more = if iss.stacked() {
+                    iss.steps[iss.step].pr = Some(pr);
+                    iss.step + 1 < iss.steps.len()
+                } else {
+                    false
+                };
+
+                if more {
+                    sometimes!("stack advanced to the next step");
+                    let iss = self.issues.get_mut(&id).unwrap();
+                    iss.step += 1;
+                    // Per-step fields. The next step is a different branch and a
+                    // different commit, so nothing about this one carries over — least of
+                    // all the verification (I2).
+                    iss.pr = None;
+                    iss.head = None;
+                    iss.verified_head = None;
+                    self.set_state(id, State::Solving);
+                    let mut out = self.drive(id);
+                    out.push(Effect::Persist);
+                    return out;
+                }
+
+                self.set_state(id, State::PrOpen);
                 vec![Effect::Persist]
             }
 
@@ -610,6 +759,7 @@ impl World {
                     // The plan was approved against requirements that have now changed,
                     // so the approval no longer means anything.
                     State::PlanOk => {
+                        self.issues.get_mut(&id).unwrap().plan_approved = false;
                         self.set_state(id, State::AwaitingPlan);
                         vec![
                             self.comment(

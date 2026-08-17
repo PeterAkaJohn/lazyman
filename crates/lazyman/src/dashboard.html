@@ -82,7 +82,7 @@
     <table>
       <thead><tr>
         <th>Issue</th><th>Title</th><th>State</th><th>Verdict</th>
-        <th>PR</th><th>Spec</th><th>Fails</th>
+        <th>PR</th><th>Spec</th><th>Fails</th><th></th>
       </tr></thead>
       <tbody id="rows"></tbody>
     </table>
@@ -127,6 +127,16 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 
+// A stacked issue has one PR per step, so show progress rather than a single number.
+const stackCell = i => {
+  const steps = i.steps || [];
+  if (steps.length > 1) {
+    const open = steps.filter(s => s.pr).length;
+    return `${open}/${steps.length}` + (open ? ` · #${steps.find(s => s.pr).pr}…` : '');
+  }
+  return i.pr ? '#' + i.pr : '—';
+};
+
 let editing = null;      // issue number being edited
 let baseVersion = null;  // version the textarea was loaded from
 let canEdit = false;
@@ -150,10 +160,22 @@ async function refresh() {
       <td>${esc(i.title)}</td>
       <td><span class="badge ${i.state}">${i.state}</span></td>
       <td class="num">${i.verdict ?? '—'}</td>
-      <td class="num">${i.pr ? '#' + i.pr : '—'}</td>
+      <td class="num">${stackCell(i)}</td>
       <td class="num">v${i.spec_version}</td>
       <td class="num">${i.failures || '—'}</td>
+      <td>${i.state === 'PlanOk' && canEdit
+            ? `<button data-go="${i.id}">Go${i.steps.length > 1 ? ` (${i.steps.length} steps)` : ''}</button>`
+            : ''}</td>
     </tr>`).join('');
+  for (const b of document.querySelectorAll('button[data-go]')) {
+    b.onclick = async ev => {
+      ev.stopPropagation();               // do not also open the editor
+      b.disabled = true;
+      const r = await fetch(`/api/go/${b.dataset.go}`, { method: 'POST' });
+      if (!r.ok) { alert(await r.text()); b.disabled = false; }
+      refresh(); refreshAudit();
+    };
+  }
   for (const tr of document.querySelectorAll('tr.pick')) {
     tr.onclick = () => open(Number(tr.dataset.issue), issues.find(i => i.id == tr.dataset.issue));
   }

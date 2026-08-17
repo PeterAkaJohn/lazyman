@@ -37,22 +37,49 @@ impl World {
                 assert!(iss.head.is_some(), "I1: issue {id} has a PR but no commit");
             }
 
-            // I12 — HARD work belongs to a person, so a HARD verdict never sends the
-            // machine to write code.
+            // I12 — the machine never works on a hard problem nobody thought through.
             //
-            // Stated as "no in-flight solve", NOT "no PR exists". The fuzzer found the
-            // difference: an issue can be triaged EASY, get a PR, quarantine, be released
-            // by a human, and be re-triaged HARD — at which point the PR exists
-            // legitimately and predates the verdict. Asserting `pr.is_none()` there would
-            // be asserting a history that never happened, and the honest fix is not to
-            // clear the PR (that risks opening a second one, I1) but to assert the thing
-            // that is actually guaranteed.
-            if iss.verdict == Some(crate::world::Verdict::Hard) {
+            // This used to read "a HARD verdict never sends the machine to write code",
+            // which was the right invariant while lazyman refused hard work outright. Now
+            // that an approved plan is a mandate, the guarantee moves rather than
+            // disappears: implementation requires an approval that a grader gave and that
+            // no requirements edit has since invalidated.
+            //
+            // Still stated as "no in-flight solve", NOT "no PR exists". The fuzzer found
+            // that difference: an issue can be triaged EASY, get a PR, quarantine, be
+            // released by a human, and be re-triaged HARD — at which point the PR exists
+            // legitimately and predates the verdict.
+            if iss.verdict == Some(crate::world::Verdict::Hard)
+                && matches!(iss.state, State::Solving | State::Verifying)
+            {
                 assert!(
-                    !matches!(iss.state, State::Solving | State::Verifying),
-                    "I12: HARD issue {id} is in {:?} — lazyman is writing code for it",
-                    iss.state
+                    iss.plan_approved,
+                    "I12: lazyman is implementing HARD issue {id} with no approved plan"
                 );
+            }
+
+            // I13 — the stack is contiguous and never runs ahead of itself.
+            if iss.stacked() {
+                assert!(
+                    iss.step < iss.steps.len(),
+                    "I13: issue {id} is on step {} of {} steps",
+                    iss.step,
+                    iss.steps.len()
+                );
+                // Every step below the cursor has landed a PR; none above has.
+                for (n, st) in iss.steps.iter().enumerate() {
+                    if n < iss.step {
+                        assert!(st.pr.is_some(), "I13: step {n} of issue {id} has no PR but step {} started", iss.step);
+                    } else if n > iss.step {
+                        assert!(st.pr.is_none(), "I13: step {n} of issue {id} has a PR before it was started");
+                    }
+                }
+                // I1, per step: two steps must never claim the same pull request.
+                let mut prs: Vec<u64> = iss.steps.iter().filter_map(|st| st.pr).collect();
+                prs.sort_unstable();
+                let before = prs.len();
+                prs.dedup();
+                assert_eq!(before, prs.len(), "I1: two steps of issue {id} share a PR");
             }
             if iss.state == State::PlanOk {
                 assert_eq!(

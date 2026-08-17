@@ -156,6 +156,7 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
 
         Effect::OpenPr { issue, head, base, title } => {
             let body = pr_body(&ctx, issue);
+            let branch = head.clone();
             match ctx.forge.open_pr(&head, &base, &title, &body).await {
                 Ok(pr) => {
                     // Always refresh the body, because `open_pr` returns an existing PR
@@ -164,8 +165,8 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
                     if let Err(err) = ctx.forge.update_pr(pr, &body).await {
                         ctx.say(format!("#{issue} PR #{pr} body not updated: {err}")).await;
                     }
-                    ctx.say(format!("#{issue} -> PR #{pr}")).await;
-                    let _ = ctx.tx.send(Event::PrOpened { issue, pr });
+                    ctx.say(format!("#{issue} {branch} -> PR #{pr} (base {base})")).await;
+                    let _ = ctx.tx.send(Event::PrOpened { issue, pr, branch });
                 }
                 Err(err) => {
                     ctx.say(format!("#{issue} open_pr failed: {err}")).await;
@@ -198,13 +199,18 @@ async fn perform(ctx: Arc<Ctx>, e: Effect) {
             ctx.say(format!("#{id} grading plan")).await;
             ctx.activity.lock().unwrap().insert(id, Vec::new());
             match grade(&ctx, id).await {
-                Ok((passed, message, cost)) => {
+                Ok((passed, message, steps, cost)) => {
                     ctx.say(format!(
-                        "#{id} plan {}  (${cost:.2})",
-                        if passed { "APPROVED" } else { "needs revision" }
+                        "#{id} plan {}{}  (${cost:.2})",
+                        if passed { "APPROVED" } else { "needs revision" },
+                        if passed && steps.len() > 1 {
+                            format!(" — {} steps", steps.len())
+                        } else {
+                            String::new()
+                        }
                     ))
                     .await;
-                    let _ = ctx.tx.send(Event::GradeDone { issue: id, passed, message });
+                    let _ = ctx.tx.send(Event::GradeDone { issue: id, passed, message, steps });
                 }
                 Err(err) => {
                     ctx.say(format!("#{id} grading failed: {err}")).await;
@@ -265,8 +271,49 @@ async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<(Option<
     tokio::fs::write(dir.join(format!("{id}.md")), &spec_md).await?;
 
     let issue = ctx.forge.issue(id).await?;
+    // Which step of which plan, if this is a stacked implementation. The step's own
+    // brief matters more than the whole plan here: the diff has to be reviewable alone.
+    let (plan, step_brief) = {
+        let w = ctx.world.lock().await;
+        let iss = &w.issues[&id];
+        let plan = if iss.plan_approved {
+            ctx.store.get(&format!("plan:{id}"))?.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let brief = if iss.stacked() {
+            let list: Vec<String> = iss
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(n, st)| {
+                    let mark = match n.cmp(&iss.step) {
+                        std::cmp::Ordering::Less => "done",
+                        std::cmp::Ordering::Equal => "THIS STEP",
+                        std::cmp::Ordering::Greater => "later",
+                    };
+                    format!("{}. [{mark}] {}", n + 1, st.title)
+                })
+                .collect();
+            format!(
+                "This is step {} of {} in an approved plan. Implement ONLY this step.\n\n{}\n\n                 Steps marked `done` are already on the branch below yours — build on them, do \
+                 not redo them. Steps marked `later` are not yours: leaving a seam for them is \
+                 correct, doing them early is not. Your step must leave the tree green by \
+                 itself, because its checks run before the later steps exist.",
+                iss.step + 1,
+                iss.steps.len(),
+                list.join("\n")
+            )
+        } else {
+            "This issue is implemented as a single change.".to_string()
+        };
+        (plan, brief)
+    };
+
     let prompt = SOLVE_PROMPT
         .replace("{FEEDBACK}", &feedback(ctx, id))
+        .replace("{PLAN}", if plan.is_empty() { "(none — this was not a planned issue)" } else { &plan })
+        .replace("{STEP}", &step_brief)
         .replace("{SPEC}", &spec_md)
         .replace("{NUMBER}", &id.to_string())
         .replace("{TITLE}", &issue.title)
@@ -294,13 +341,16 @@ async fn solve(ctx: &Arc<Ctx>, id: u64, expect_head: Option<&str>) -> R<(Option<
 /// Judge a developer's plan against the code. Reads only — this never writes anything,
 /// and an approved plan does **not** hand the work to the machine (I12). HARD issues
 /// belong to a person; lazyman's job here is the gate, not the work.
-async fn grade(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String, f64)> {
+async fn grade(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String, Vec<String>, f64)> {
     let _hold = ctx.workspace.lock().await;
     ctx.git.refresh().await?;
 
     let spec_md = ctx.store.get(&format!("spec:{id}"))?.ok_or("no spec on file")?;
     let issue = ctx.forge.issue(id).await?;
     let plan = client_thread(ctx, id).await?;
+    // Kept for the implementation step: the plan is the mandate, and re-deriving it from
+    // comments at solve time would pick up the grader's own feedback as well.
+    ctx.store.put(&format!("plan:{id}"), &plan)?;
 
     let prompt = GRADE_PROMPT
         .replace("{SPEC}", &spec_md)
@@ -317,7 +367,41 @@ async fn grade(ctx: &Arc<Ctx>, id: u64) -> R<(bool, String, f64)> {
     }
 
     let (passed, message) = parse_verdict(&session.text)?;
-    Ok((passed, message, session.cost_usd))
+    let steps = parse_steps(&message);
+    Ok((passed, message, steps, session.cost_usd))
+}
+
+/// Pull the `steps` fenced block out of an approved plan's feedback.
+///
+/// Absent or empty is fine and means "one indivisible change" — the issue implements on a
+/// single branch rather than a stack. Only a plan the grader actually broke into steps
+/// gets stacked, which keeps a two-line plan from becoming a two-PR ceremony.
+fn parse_steps(message: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in message.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            if inside {
+                break;
+            }
+            inside = t.trim_start_matches('`').trim() == "steps";
+            continue;
+        }
+        if !inside || t.is_empty() {
+            continue;
+        }
+        // "1. title", "1) title", "- title"
+        let title = t
+            .split_once(". ")
+            .filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit()))
+            .or_else(|| t.split_once(") ").filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit())))
+            .map(|(_, rest)| rest)
+            .or_else(|| t.strip_prefix("- "))
+            .unwrap_or(t);
+        out.push(title.trim().to_string());
+    }
+    out
 }
 
 /// Split `VERDICT: PASS|REVISE` off the front of the grader's reply.

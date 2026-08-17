@@ -65,7 +65,7 @@ impl Sim {
             return;
         }
         let id = *rng.pick(&live);
-        self.branches.insert(format!("lazyman/{id}"), "developer-commit".to_string());
+        self.branches.insert(w.issues[&id].branch(), "developer-commit".to_string());
     }
 
     fn next_event(&mut self, rng: &mut Rng, w: &World) -> Event {
@@ -88,6 +88,21 @@ impl Sim {
                 Event::IssueSeen { id, title: format!("issue {id}") }
             }
             4 if !ids.is_empty() => Event::ClientReplied(*rng.pick(&ids)),
+            // A human starting an approved plan.
+            8 => {
+                let ready: Vec<IssueId> = w
+                    .issues
+                    .values()
+                    .filter(|i| i.state == State::PlanOk)
+                    .map(|i| i.id)
+                    .collect();
+                if ready.is_empty() {
+                    self.now += 1;
+                    Event::Tick(self.now)
+                } else {
+                    Event::GoAhead(*rng.pick(&ready))
+                }
+            }
             // A developer pushing back, including on issues that quarantined.
             7 if !ids.is_empty() => Event::ChatRequested(*rng.pick(&ids)),
             // A developer answering a HARD issue with their approach.
@@ -145,7 +160,7 @@ impl Sim {
                 } else {
                     self.next_sha += 1;
                     let sha = format!("sha{}", self.next_sha);
-                    self.branches.insert(format!("lazyman/{id}"), sha.clone());
+                    self.branches.insert(w.issues[&id].branch(), sha.clone());
                     Some(Event::SolveDone { issue: id, head: Some(sha) })
                 }
             }
@@ -158,10 +173,15 @@ impl Sim {
                     if passed {
                         sometimes!("plan approved");
                     }
+                    // Plans of varying length, including one-step and no-step, so the
+                    // stack machinery is exercised at every size.
+                    let n = rng.below(4);
+                    let steps = (0..n).map(|i| format!("step {}", i + 1)).collect();
                     Some(Event::GradeDone {
                         issue: id,
                         passed,
                         message: format!("grade v{}", rng.below(1_000_000)),
+                        steps,
                     })
                 }
             }
@@ -196,11 +216,11 @@ impl Sim {
                 );
                 if let Some(pr) = self.prs.get(&head) {
                     sometimes!("PR create found existing branch");
-                    Some(Event::PrOpened { issue, pr: *pr })
+                    Some(Event::PrOpened { issue, pr: *pr, branch: head })
                 } else {
                     self.next_pr += 1;
-                    self.prs.insert(head, self.next_pr);
-                    Some(Event::PrOpened { issue, pr: self.next_pr })
+                    self.prs.insert(head.clone(), self.next_pr);
+                    Some(Event::PrOpened { issue, pr: self.next_pr, branch: head })
                 }
             }
 

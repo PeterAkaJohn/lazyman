@@ -9,6 +9,7 @@
 //! lazyman calibrate 30     triage the last 30 CLOSED issues read-only, print a table
 //! lazyman check 43         CI gate: criteria ticked, and a HARD plan approved
 //! lazyman chat 43 "..."    argue with the change; lazyman revises and re-verifies
+//! lazyman go 43            start implementing an approved plan
 //! ```
 
 use std::env;
@@ -54,6 +55,14 @@ async fn main() -> R<()> {
             return Err("say what you want changed: lazyman chat 43 \"use the existing helper\"".into());
         }
         return chat(issue, &message).await;
+    }
+
+    if args.first().map(String::as_str) == Some("go") {
+        let issue = args
+            .get(1)
+            .and_then(|s| s.trim_start_matches('#').parse().ok())
+            .ok_or("usage: lazyman go <issue>")?;
+        return go(issue).await;
     }
 
     // `check` runs in CI, where none of the daemon's configuration exists. Dispatch it
@@ -209,14 +218,7 @@ async fn calibrate(ctx: Arc<Ctx>, n: usize) -> R<()> {
 /// policeman, and people route around policemen. This is the half where you get to
 /// argue, and lazyman does the work again with your objection in hand.
 async fn chat(issue: u64, message: &str) -> R<()> {
-    let base = env_or("LAZYMAN_URL", "http://localhost:8080");
-    let token = env::var("LAZYMAN_DASHBOARD_TOKEN")
-        .map_err(|_| "LAZYMAN_DASHBOARD_TOKEN is required — the same one the dashboard uses")?;
-    let who = env::var("LAZYMAN_WHO")
-        .or_else(|_| env::var("USER"))
-        .unwrap_or_else(|_| "someone".into());
-    let http = reqwest::Client::new();
-
+    let (http, base, token, who) = client()?;
     let resp = http
         .post(format!("{base}/api/chat/{issue}"))
         .header("X-Lazyman-Token", &token)
@@ -229,11 +231,54 @@ async fn chat(issue: u64, message: &str) -> R<()> {
     if !resp.status().is_success() {
         return Err(format!("{}: {}", resp.status(), resp.text().await.unwrap_or_default()).into());
     }
-    println!("#{issue} · sent as {who}
-");
+    println!("#{issue} · sent as {who}\n");
+    follow(&http, &base, issue).await
+}
 
-    // Follow the same activity feed the dashboard shows. Polling rather than streaming:
-    // the daemon already publishes this for the browser, so there is nothing to add.
+/// Start implementing an approved plan, and watch it go.
+async fn go(issue: u64) -> R<()> {
+    let (http, base, token, who) = client()?;
+    let resp = http
+        .post(format!("{base}/api/go/{issue}"))
+        .header("X-Lazyman-Token", &token)
+        .header("X-Lazyman-Who", &who)
+        .send()
+        .await
+        .map_err(|e| format!("could not reach lazyman at {base}: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("{}: {}", resp.status(), resp.text().await.unwrap_or_default()).into());
+    }
+    let steps = resp
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v["steps"].as_u64())
+        .unwrap_or(0);
+    if steps > 1 {
+        println!("#{issue} · {steps} steps, one pull request each, stacked in order\n");
+    } else {
+        println!("#{issue} · implementing\n");
+    }
+    follow(&http, &base, issue).await
+}
+
+fn client() -> R<(reqwest::Client, String, String, String)> {
+    let base = env_or("LAZYMAN_URL", "http://localhost:8080");
+    let token = env::var("LAZYMAN_DASHBOARD_TOKEN")
+        .map_err(|_| "LAZYMAN_DASHBOARD_TOKEN is required — the same one the dashboard uses")?;
+    let who = env::var("LAZYMAN_WHO")
+        .or_else(|_| env::var("USER"))
+        .unwrap_or_else(|_| "someone".into());
+    Ok((reqwest::Client::new(), base, token, who))
+}
+
+/// Print the model's activity for one issue until it settles.
+///
+/// Polling the same feed the dashboard reads rather than opening a second streaming
+/// channel: the daemon already publishes it, so there is nothing to add and nothing to
+/// keep in step.
+async fn follow(http: &reqwest::Client, base: &str, issue: u64) -> R<()> {
     let mut shown = 0usize;
     let mut idle = 0u32;
     loop {

@@ -67,6 +67,26 @@ Then a blank line, then a message posted verbatim to the issue for the developer
 
 - **PASS** — say in a sentence or two what convinced you, and name anything you would
   keep an eye on. Do not pad it with advice they did not ask for.
+
+  Then, at the very end, list the plan's steps in a fenced block tagged `steps`:
+
+  ````
+  ```steps
+  1. Key issues by repo: RepoId, nested map, Issue.repo
+  2. Per-repo cursor, and I7 becomes per-repo
+  3. Scope I1 per repo in invariants and the sim harness
+  ```
+  ````
+
+  **Each step becomes its own branch and its own pull request**, based on the one below
+  it, so they are reviewed and merged in order. That means every step has to stand alone:
+  it must leave the tree green on its own, because its checks run before the next step
+  exists. A step that only compiles once the following one lands is not a step — merge it
+  into its neighbour.
+
+  These are the developer's steps, not yours. Use their sequence and their words where you
+  can; you are transcribing a plan you just approved, not rewriting it. If the plan is
+  genuinely one indivisible change, emit a single step and say so.
 - **REVISE** — the specific gaps, numbered, each one answerable. Quote the part of the
   plan you mean and name the file or caller it missed. "Add more detail" is not
   feedback; "step 3 rewrites `Store::save` but four callers in `daemon.rs` assume the

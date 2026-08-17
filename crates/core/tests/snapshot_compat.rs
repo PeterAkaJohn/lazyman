@@ -78,7 +78,7 @@ fn a_second_solve_must_be_verified_again() {
     w.step(Event::TriageDone { issue: 1, verdict: Verdict::Easy, message: "ok".into() });
     w.step(Event::SolveDone { issue: 1, head: Some("aaa".into()) });
     w.step(Event::VerifyDone { issue: 1, passed: true, output: String::new() });
-    w.step(Event::PrOpened { issue: 1, pr: 7 });
+    w.step(Event::PrOpened { issue: 1, pr: 7, branch: "lazyman/1".into() });
     assert_eq!(w.issues[&1].state, lazyman_core::State::PrOpen);
 
     // A developer pushes back; lazyman solves again and produces a different commit.
@@ -118,4 +118,97 @@ fn an_open_pr_from_the_boolean_era_reverifies_instead_of_panicking() {
         effects.iter().any(|e| matches!(e, lazyman_core::Effect::Verify(4))),
         "it must be re-verified, got {effects:?}"
     );
+}
+
+/// A HARD issue with an approved plan implements as a stack: one branch and one pull
+/// request per step, each based on the step below it. That chain is what GitHub recognises
+/// as a stacked pull request, and what Gitea serves as plain base-branch PRs.
+#[test]
+fn an_approved_plan_implements_as_a_stack() {
+    use lazyman_core::{Effect, Event, State, Verdict};
+
+    let mut w = World::default();
+    w.step(Event::IssueSeen { id: 9, title: "multi repo".into() });
+    w.step(Event::TriageDone { issue: 9, verdict: Verdict::Hard, message: "plan?".into() });
+    w.step(Event::PlanSubmitted(9));
+    w.step(Event::GradeDone {
+        issue: 9,
+        passed: true,
+        message: "start monday".into(),
+        steps: vec!["core keying".into(), "per-repo cursor".into(), "scope I1".into()],
+    });
+
+    // Approved is not started: a human says go.
+    assert_eq!(w.issues[&9].state, State::PlanOk);
+    assert!(w.issues[&9].plan_approved);
+
+    let mut opened: Vec<(String, String)> = Vec::new();
+    let mut effects = w.step(Event::GoAhead(9));
+
+    for step in 1..=3 {
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::Solve { .. })),
+            "step {step} should solve, got {effects:?}"
+        );
+        assert_eq!(w.issues[&9].branch(), format!("lazyman/9-{step}"));
+
+        w.step(Event::SolveDone { issue: 9, head: Some(format!("sha{step}")) });
+        effects = w.step(Event::VerifyDone { issue: 9, passed: true, output: String::new() });
+
+        let (head, base) = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::OpenPr { head, base, .. } => Some((head.clone(), base.clone())),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("step {step} produced no OpenPr: {effects:?}"));
+        opened.push((head.clone(), base));
+
+        effects = w.step(Event::PrOpened { issue: 9, pr: 100 + step as u64, branch: head });
+    }
+
+    // Each PR is based on the branch below it. That is the entire mechanic.
+    assert_eq!(
+        opened,
+        vec![
+            ("lazyman/9-1".to_string(), "main".to_string()),
+            ("lazyman/9-2".to_string(), "lazyman/9-1".to_string()),
+            ("lazyman/9-3".to_string(), "lazyman/9-2".to_string()),
+        ]
+    );
+    assert_eq!(w.issues[&9].state, State::PrOpen, "the last step settles the issue");
+    let prs: Vec<Option<u64>> = w.issues[&9].steps.iter().map(|s| s.pr).collect();
+    assert_eq!(prs, vec![Some(101), Some(102), Some(103)]);
+}
+
+/// REGRESSION: a redelivered PrOpened from an earlier step used to be recorded against
+/// whichever step was current, putting one pull request on two steps. The event carries
+/// the branch it was opened for so attribution is exact rather than inferred.
+#[test]
+fn a_redelivered_pr_event_is_attributed_by_branch() {
+    use lazyman_core::{Event, Verdict};
+
+    let mut w = World::default();
+    w.step(Event::IssueSeen { id: 9, title: "t".into() });
+    w.step(Event::TriageDone { issue: 9, verdict: Verdict::Hard, message: "?".into() });
+    w.step(Event::PlanSubmitted(9));
+    w.step(Event::GradeDone {
+        issue: 9,
+        passed: true,
+        message: "go".into(),
+        steps: vec!["one".into(), "two".into()],
+    });
+    w.step(Event::GoAhead(9));
+    w.step(Event::SolveDone { issue: 9, head: Some("sha1".into()) });
+    w.step(Event::VerifyDone { issue: 9, passed: true, output: String::new() });
+    w.step(Event::PrOpened { issue: 9, pr: 101, branch: "lazyman/9-1".into() });
+
+    // Now on step 2, with step 1's event arriving again.
+    assert_eq!(w.issues[&9].step, 1);
+    w.step(Event::SolveDone { issue: 9, head: Some("sha2".into()) });
+    w.step(Event::VerifyDone { issue: 9, passed: true, output: String::new() });
+    w.step(Event::PrOpened { issue: 9, pr: 101, branch: "lazyman/9-1".into() });
+
+    assert_eq!(w.issues[&9].steps[1].pr, None, "step 1's PR must not land on step 2");
+    assert_eq!(w.issues[&9].steps[0].pr, Some(101));
 }

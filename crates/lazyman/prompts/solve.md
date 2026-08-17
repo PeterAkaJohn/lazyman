@@ -1,6 +1,14 @@
 Implement one issue. You are on a fresh branch off the base branch, in a working clone.
 Triage already read this repo and judged the change small and unambiguous.
 
+## Which step this is
+
+{STEP}
+
+## The approved plan
+
+{PLAN}
+
 ## The spec
 
 This is the contract. Nothing else counts as done, and nothing outside it is in scope.

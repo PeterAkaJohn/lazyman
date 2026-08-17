@@ -26,6 +26,7 @@ pub async fn serve(ctx: Arc<Ctx>, bind: &str) {
         .route("/api/spec/{issue}", get(read_spec).put(write_spec))
         .route("/api/audit", get(audit))
         .route("/api/chat/{issue}", post(chat))
+        .route("/api/go/{issue}", post(go))
         .with_state(ctx);
 
     let listener = tokio::net::TcpListener::bind(bind).await.expect("bind dashboard");
@@ -198,6 +199,41 @@ async fn chat(
     ctx.say(format!("#{issue} feedback from {who}: {}", truncate(message, 80))).await;
 
     (StatusCode::ACCEPTED, Json(serde_json::json!({ "messages": n }))).into_response()
+}
+
+/// Start implementing an approved plan.
+///
+/// Separate from approval on purpose: a grader saying "this plan holds" should not launch
+/// hours of unattended work on a thirteen-day change, and the person who approves is
+/// often not the person who wants it started now.
+async fn go(State(ctx): State<Arc<Ctx>>, Path(issue): Path<u64>, headers: HeaderMap) -> impl IntoResponse {
+    let who = match may_write(&ctx, &headers) {
+        Ok(w) => w,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
+    let (state, steps) = {
+        let w = ctx.world.lock().await;
+        match w.issues.get(&issue) {
+            Some(i) => (i.state, i.steps.len()),
+            None => return (StatusCode::NOT_FOUND, "lazyman does not know that issue.").into_response(),
+        }
+    };
+    if state != lazyman_core::State::PlanOk {
+        return (
+            StatusCode::CONFLICT,
+            format!("#{issue} is {state:?}, not PlanOk — only an approved plan can be started."),
+        )
+            .into_response();
+    }
+
+    let _ = ctx.store.audit(now_ms(), issue, &who, "started implementation");
+    let _ = ctx.tx.send(Event::GoAhead(issue));
+    ctx.say(format!(
+        "#{issue} implementation started by {who}{}",
+        if steps > 1 { format!(" — {steps} steps") } else { String::new() }
+    ))
+    .await;
+    (StatusCode::ACCEPTED, Json(serde_json::json!({ "steps": steps }))).into_response()
 }
 
 fn truncate(s: &str, n: usize) -> String {
