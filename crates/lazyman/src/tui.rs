@@ -99,6 +99,10 @@ async fn drive(term: &mut Term, app: &mut App) -> R<()> {
                     KeyCode::Backspace => {
                         buf.pop();
                     }
+                    KeyCode::Tab => {
+                        let buf = buf.clone();
+                        app.complete_path(&buf).await;
+                    }
                     KeyCode::Char(c) => buf.push(c),
                     _ => {}
                 }
@@ -196,6 +200,61 @@ impl App {
             Err(e) => format!("{e}"),
         };
         self.reload().await;
+    }
+
+    /// Tab-complete the `@word` being typed, against the paths in the daemon's clone.
+    ///
+    /// The same endpoint the shell completion calls — the paths live in the container, not
+    /// on this machine, so there is nothing local to complete against and no second
+    /// implementation to keep in step.
+    async fn complete_path(&mut self, buf: &str) {
+        let Some(at) = buf.rfind('@') else {
+            self.msg = "type @ first to complete a path".into();
+            return;
+        };
+        let (head, needle) = buf.split_at(at + 1);
+        if needle.contains(' ') {
+            return;
+        }
+
+        let hits: Vec<String> = match self
+            .http
+            .get(format!("{}/api/paths", self.base))
+            .query(&[("q", needle)])
+            .send()
+            .await
+        {
+            Ok(r) => r.json().await.unwrap_or_default(),
+            Err(e) => {
+                self.msg = format!("{e}");
+                return;
+            }
+        };
+
+        match hits.len() {
+            0 => self.msg = format!("no path matches {needle:?}"),
+            1 => {
+                self.input = Some(format!("{head}{} ", hits[0]));
+                self.msg.clear();
+            }
+            _ => {
+                // Fill in as far as every candidate agrees, then show the choices — the
+                // behaviour a shell has, rather than guessing at one of them.
+                let common = hits.iter().skip(1).fold(hits[0].clone(), |acc, h| {
+                    let n = acc.chars().zip(h.chars()).take_while(|(a, b)| a == b).count();
+                    acc.chars().take(n).collect()
+                });
+                if common.len() > needle.len() {
+                    self.input = Some(format!("{head}{common}"));
+                }
+                self.msg = format!(
+                    "{} matches: {}{}",
+                    hits.len(),
+                    hits.iter().take(4).map(String::as_str).collect::<Vec<_>>().join("  "),
+                    if hits.len() > 4 { " …" } else { "" }
+                );
+            }
+        }
     }
 
     async fn send_chat(&mut self, text: &str) {
@@ -399,7 +458,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
             Style::default().fg(Color::DarkGray),
         )),
         None => Line::from(Span::styled(
-            "e edit spec   c chat   g go   R release   r refresh   q quit",
+            "e edit spec   c chat (tab completes @paths)   g go   R release   q quit",
             Style::default().fg(Color::DarkGray),
         )),
     };

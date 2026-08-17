@@ -9,9 +9,12 @@
 //! lazyman calibrate 30     triage the last 30 CLOSED issues read-only, print a table
 //! lazyman check 43         CI gate: criteria ticked, and a HARD plan approved
 //! lazyman chat 43 "..."    argue with the change; lazyman revises and re-verifies
+//! lazyman chat 43 @f.rs ".."   ... with a file attached
 //! lazyman go 43            start implementing an approved plan
 //! lazyman status            the queue, and what needs a human
 //! lazyman tui               the same, live, with keys
+//! lazyman paths forge       paths in the watched repo, for @-completion
+//! lazyman completions zsh   a completion script for the above
 //! ```
 
 use std::env;
@@ -53,11 +56,11 @@ async fn main() -> R<()> {
             .get(1)
             .and_then(|s| s.trim_start_matches('#').parse().ok())
             .ok_or("usage: lazyman chat <issue> \"what you want changed\"")?;
-        let message = args[2..].join(" ");
+        let (message, attached) = split_attachments(&args[2..]);
         if message.trim().is_empty() {
             return Err("say what you want changed: lazyman chat 43 \"use the existing helper\"".into());
         }
-        return chat(issue, &message).await;
+        return chat(issue, &format!("{message}{attached}")).await;
     }
 
     if args.first().map(String::as_str) == Some("status") {
@@ -66,6 +69,14 @@ async fn main() -> R<()> {
 
     if args.first().map(String::as_str) == Some("tui") {
         return tui::run().await;
+    }
+
+    if args.first().map(String::as_str) == Some("paths") {
+        return paths(args.get(1).map(String::as_str).unwrap_or("")).await;
+    }
+
+    if args.first().map(String::as_str) == Some("completions") {
+        return completions(args.get(1).map(String::as_str).unwrap_or(""));
     }
 
     if args.first().map(String::as_str) == Some("go") {
@@ -244,6 +255,120 @@ async fn chat(issue: u64, message: &str) -> R<()> {
     }
     println!("#{issue} · sent as {who}\n");
     follow(&http, &base, issue).await
+}
+
+/// Paths in the watched repo matching a query. What a completion script calls.
+async fn paths(query: &str) -> R<()> {
+    let base = env_or("LAZYMAN_URL", "http://localhost:8080");
+    let hits: Vec<String> = reqwest::Client::new()
+        .get(format!("{base}/api/paths"))
+        .query(&[("q", query)])
+        .send()
+        .await
+        .map_err(|e| format!("could not reach lazyman at {base}: {e}"))?
+        .json()
+        .await?;
+    for h in hits {
+        println!("{h}");
+    }
+    Ok(())
+}
+
+/// A completion script for `@path` arguments.
+///
+/// Printed rather than installed: where completions live differs per shell and per
+/// machine, and a tool that writes into someone's dotfiles uninvited is a tool people
+/// stop trusting.
+fn completions(shell: &str) -> R<()> {
+    let script = match shell {
+        "bash" => r#"# lazyman completions bash >> ~/.bashrc  (or source it)
+_lazyman() {
+  local cur=${COMP_WORDS[COMP_CWORD]}
+  if [[ $cur == @* ]]; then
+    COMPREPLY=($(compgen -P @ -W "$(lazyman paths "${cur#@}" 2>/dev/null)" -- "${cur#@}"))
+  else
+    COMPREPLY=($(compgen -W "status tui chat go check calibrate paths completions" -- "$cur"))
+  fi
+}
+complete -F _lazyman lazyman
+"#,
+        "zsh" => r#"# lazyman completions zsh > ~/.zfunc/_lazyman  (with ~/.zfunc on $fpath)
+#compdef lazyman
+_lazyman() {
+  if [[ $words[$CURRENT] == @* ]]; then
+    local q=${words[$CURRENT]#@}
+    compadd -P @ -- ${(f)"$(lazyman paths $q 2>/dev/null)"}
+  else
+    compadd status tui chat go check calibrate paths completions
+  fi
+}
+_lazyman "$@"
+"#,
+        "fish" => r#"# lazyman completions fish > ~/.config/fish/completions/lazyman.fish
+complete -c lazyman -n __fish_use_subcommand -a "status tui chat go check calibrate paths completions"
+complete -c lazyman -n 'string match -q "@*" -- (commandline -ct)' -f   -a '(printf "@%s
+" (lazyman paths (string replace -r "^@" "" -- (commandline -ct)) 2>/dev/null))'
+"#,
+        other => {
+            return Err(format!("no completions for {other:?} — try bash, zsh or fish").into());
+        }
+    };
+    print!("{script}");
+    Ok(())
+}
+
+/// Pull `@path` arguments out of a chat message and read them in.
+///
+/// Pointing at a file beats describing it. Read from the local working copy rather than
+/// the daemon's clone, because the developer means the file they are looking at.
+///
+/// A directory sends its listing, not its bytes: a directory of source is easily larger
+/// than the useful context, and quietly shipping 400KB is worse than shipping a tree.
+fn split_attachments(args: &[String]) -> (String, String) {
+    let mut words = Vec::new();
+    let mut attached = String::new();
+
+    for arg in args {
+        let Some(path) = arg.strip_prefix('@') else {
+            words.push(arg.clone());
+            continue;
+        };
+        let p = std::path::Path::new(path);
+        if p.is_dir() {
+            let mut names: Vec<String> = std::fs::read_dir(p)
+                .map(|rd| {
+                    rd.filter_map(Result::ok)
+                        .map(|e| {
+                            let n = e.file_name().to_string_lossy().to_string();
+                            if e.path().is_dir() { format!("{n}/") } else { n }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            attached.push_str(&format!("\n\n--- {path} (listing) ---\n{}", names.join("\n")));
+        } else {
+            match std::fs::read_to_string(p) {
+                Ok(text) => {
+                    const CAP: usize = 20_000;
+                    let (body, note) = if text.len() > CAP {
+                        // Cut on a char boundary; a byte slice can land mid-UTF-8.
+                        let end = text.char_indices().map(|(i, _)| i).take_while(|i| *i <= CAP).last().unwrap_or(0);
+                        (&text[..end], "\n… truncated")
+                    } else {
+                        (text.as_str(), "")
+                    };
+                    attached.push_str(&format!("\n\n--- {path} ---\n{body}{note}"));
+                }
+                Err(e) => {
+                    // Say so rather than silently dropping it: a developer who thinks they
+                    // attached a file and did not will be arguing with the wrong answer.
+                    eprintln!("lazyman: could not read {path}: {e}");
+                }
+            }
+        }
+    }
+    (words.join(" "), attached)
 }
 
 /// The queue, and — the part that matters — what is waiting on a person.
@@ -552,6 +677,41 @@ fn civil_day(ts: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::{marker_kind, open_days};
+
+    #[test]
+    fn attaches_files_and_lists_directories() {
+        use std::fs;
+        let dir = std::env::temp_dir().join("lazyman-att-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.rs"), "fn helper() {}\n").unwrap();
+        fs::write(dir.join("sub/inner.rs"), "x").unwrap();
+
+        let file = dir.join("a.rs").to_string_lossy().to_string();
+        let subdir = dir.join("sub").to_string_lossy().to_string();
+        let args = vec![
+            format!("@{file}"),
+            "use".into(),
+            "the".into(),
+            format!("@{subdir}"),
+            "helper".into(),
+        ];
+        let (msg, attached) = super::split_attachments(&args);
+
+        assert_eq!(msg, "use the helper", "@args must not end up in the message");
+        assert!(attached.contains("fn helper() {}"), "file contents missing: {attached}");
+        // A directory sends its listing, not its bytes.
+        assert!(attached.contains("(listing)") && attached.contains("inner.rs"), "{attached}");
+        assert!(!attached.contains("\nx\n"), "directory contents should not be inlined");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_with_no_attachments_is_unchanged() {
+        let args = vec!["use".to_string(), "the".into(), "helper".into()];
+        assert_eq!(super::split_attachments(&args), ("use the helper".into(), String::new()));
+    }
 
     #[test]
     fn reads_the_plan_verdict_out_of_a_comment_marker() {

@@ -27,6 +27,7 @@ pub async fn serve(ctx: Arc<Ctx>, bind: &str) {
         .route("/api/audit", get(audit))
         .route("/api/chat/{issue}", post(chat))
         .route("/api/go/{issue}", post(go))
+        .route("/api/paths", get(paths))
         .with_state(ctx);
 
     let listener = tokio::net::TcpListener::bind(bind).await.expect("bind dashboard");
@@ -241,6 +242,33 @@ fn truncate(s: &str, n: usize) -> String {
     match one.char_indices().nth(n) {
         Some((i, _)) => format!("{}…", &one[..i]),
         None => one,
+    }
+}
+
+/// Path completion, served from the daemon's clone.
+///
+/// It has to come from here: the paths live in the container, not on the laptop running
+/// the CLI, and a developer completing `@crates/…` for a repo they have not cloned is
+/// exactly the case worth supporting.
+///
+/// ponytail: re-runs `git ls-files` per request. A few thousand paths is milliseconds and
+/// the list changes as often as the repo does; cache it per poll if a huge monorepo makes
+/// it show.
+async fn paths(
+    State(ctx): State<Arc<Ctx>>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let needle = q.get("q").map(String::as_str).unwrap_or("").to_ascii_lowercase();
+    match ctx.git.tracked().await {
+        Ok(all) => {
+            let mut hits: Vec<&String> =
+                all.iter().filter(|p| p.to_ascii_lowercase().contains(&needle)).collect();
+            // Shortest first: the match a human meant is rarely the deepest path.
+            hits.sort_by_key(|p| (p.len(), p.as_str()));
+            hits.truncate(50);
+            (StatusCode::OK, Json(hits)).into_response()
+        }
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, format!("no clone yet: {e}")).into_response(),
     }
 }
 

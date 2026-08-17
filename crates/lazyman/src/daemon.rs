@@ -594,7 +594,25 @@ pub async fn triage(ctx: &Arc<Ctx>, id: u64) -> R<(lazyman_core::Verdict, String
     ctx.git.refresh().await?;
 
     let issue = ctx.forge.issue(id).await?;
+    // A `lazyman: start in <path>` line on the issue is a hint about where to look, not a
+    // constraint on what may change — that is what `## Scope` is for.
+    let hint = issue
+        .body
+        .as_deref()
+        .unwrap_or("")
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("lazyman: start in "))
+        .map(|p| p.trim().trim_matches('`').to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hint = if hint.is_empty() {
+        "(none given — find your own way in)".to_string()
+    } else {
+        format!("Someone who knows this repo suggests starting in: {hint}")
+    };
+
     let prompt = TRIAGE_PROMPT
+        .replace("{HINT}", &hint)
         .replace("{NUMBER}", &id.to_string())
         .replace("{TITLE}", &issue.title)
         .replace("{BODY}", issue.body.as_deref().unwrap_or("(no description given)"))

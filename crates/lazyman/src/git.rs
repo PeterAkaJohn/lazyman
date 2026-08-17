@@ -90,6 +90,15 @@ impl Git {
         Ok(())
     }
 
+    /// Every tracked file in the clone.
+    ///
+    /// `ls-files`, not a directory walk: it already respects `.gitignore`, so `target/`
+    /// and `node_modules/` never appear and there is nothing to filter.
+    pub async fn tracked(&self) -> R<Vec<String>> {
+        let out = self.run(&["ls-files"], Some(&self.dir)).await?;
+        Ok(out.lines().map(str::to_string).collect())
+    }
+
     pub async fn head(&self) -> R<String> {
         self.run(&["rev-parse", "HEAD"], Some(&self.dir)).await
     }

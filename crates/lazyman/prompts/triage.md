@@ -12,6 +12,12 @@ Title: {TITLE}
 
 {COMMENTS}
 
+### Where to start
+
+{HINT}
+
+A hint, not a boundary: verify it against the code and say so if it is wrong.
+
 ## What you are deciding
 
 Exactly one of three verdicts. Read the relevant code first — "add an export button" is
