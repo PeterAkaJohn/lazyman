@@ -4,7 +4,7 @@ A daemon that watches a repo's issues, decides which ones actually need a develo
 does the ones that don't, and refuses to let the ones that do start until someone has
 thought them through.
 
-**Status: all five phases shipped.** The EASY path runs unattended, end to end: Claude reads
+**Status: all nine phases shipped.** The EASY path runs unattended, end to end: Claude reads
 the repo, classifies the issue, writes a spec, makes the change, runs the spec's own
 checks, and opens a pull request — but only if those checks pass. Unclear issues get
 questions instead; hard ones get parked for a plan.
@@ -96,7 +96,22 @@ issue #9 "Watch several repos from one daemon"
   → APPROVED: "Start Monday", four things to watch
 ```
 
-lazyman writes no code for these. `PlanOk` means "a human may now start".
+An approved plan is a mandate, so lazyman implements it — as a **stack**, one pull
+request per step, each based on the branch below it:
+
+```
+lazyman/9-1  base: main         PR #12   core keying
+lazyman/9-2  base: lazyman/9-1  PR #13   per-repo cursor
+lazyman/9-3  base: lazyman/9-2  PR #14   scope I1
+```
+
+That chain is what GitHub recognises as a stacked pull request, and what Gitea serves as
+plain base-branch PRs. Each step must leave the tree green on its own, because its checks
+run before the later steps exist.
+
+Approving does not start it. `lazyman go 9` does — approving a plan should not silently
+launch hours of unattended work, and the approver is often not the person who wants it
+started now.
 
 The gate has teeth because CI enforces it, not because it asks nicely:
 
@@ -108,6 +123,19 @@ Fails the build on an unticked criterion, on a missing spec, and on a HARD issue
 latest plan verdict is not an approval. Needs a token and nothing else — no daemon, no
 database. Wire it up with `.github/workflows/lazyman.yml` and mark it required in branch
 protection, or it is decoration again.
+
+## Staying in bounds
+
+A spec can carry a `## Scope`:
+
+```markdown
+## Scope
+- crates/lazyman/src/forge.rs
+- crates/lazyman/tests/
+```
+
+`lazyman check` **fails a pull request that touches anything outside it**. In the prompt
+alone that would be advice, and the premise of this project is that advice does not hold.
 
 ## Editing requirements
 

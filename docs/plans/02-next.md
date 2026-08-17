@@ -1,9 +1,9 @@
 # What's next
 
-Four pieces, in the order I'd build them. Phases 0–5 shipped; these are the ones asked
-for after that.
+**All four shipped.** Kept as written, with a status note on each — the reasoning is worth
+more than a tidy tick list, particularly where reality disagreed with the plan.
 
-One of them reverses a decision the previous five were built around, so it goes first.
+One of them reverses a decision the previous five were built around, so it went first.
 
 ---
 
@@ -93,9 +93,26 @@ Roughly 6 days: 2 for the step machinery in the core plus invariants and sim, 2 
 shell (branch/base chaining, per-step specs and PR bodies), 1 for the GitHub stack
 registration, 1 for the Gitea retarget path.
 
-### Open question: what starts it?
+### Status: shipped
 
-Not settled. My call unless you say otherwise: **an explicit `lazyman go 9`.** Approving a
+Steps come out of the grader's `steps` fence on PASS; no steps means one indivisible
+change, so a two-line plan does not become a two-PR ceremony. I13 asserts the stack is
+contiguous, never runs ahead of itself, and never puts one pull request on two steps.
+
+The fuzzer found three bugs here, all the same shape — identity inferred rather than
+carried:
+
+1. Advancing a step resets `head`, and a stale `PrOpened` then recorded a PR against a
+   step with no commit.
+2. A redelivered `PrOpened` from an earlier step was recorded against whichever step was
+   current, putting one pull request on two steps. `Event::PrOpened` now carries the branch
+   it was opened **for**, so attribution is exact.
+3. An issue triaged EASY, then re-triaged HARD, kept `pr` from its unstacked branch, so the
+   first stacked PR looked like a second PR for the issue.
+
+### What starts it: `lazyman go`
+
+Settled as **an explicit `lazyman go 9`.** Approving a
 plan should not silently launch hours of unattended work on a 13-day change, and the
 person who approves is often not the person who wants it started now. `PlanOk` stays a
 settled state meaning "ready", not "running".
@@ -122,8 +139,8 @@ gitea · acme/api · cursor 47
 2 need you: #44 (answer the questions), #46 (release with `lazyman chat`)
 ```
 
-Half a day. Worth doing before the TUI, because the TUI is this plus keys, and getting the
-"what actually needs a human" line right is the useful part.
+**Shipped.** A stacked issue reports `2/8 steps` rather than one PR number, and the last
+line is the one most mornings need.
 
 ---
 
@@ -158,7 +175,12 @@ and an in-TUI markdown editor would be more code than the rest of the TUI combin
 **It is a client, not a second daemon.** Same HTTP API as `chat`, so it works against a
 daemon on another machine, and there is exactly one implementation of every action.
 
-Two days, and it does not block anything else.
+**Shipped**, and verified rendering in a pty. `Tab` in the chat prompt completes `@paths`
+against the daemon's clone, filling to the common prefix and then listing the choices —
+shell behaviour rather than a guess at one of them.
+
+One bug the pty run caught: the TUI polled `/api/state` unauthenticated, so it always read
+back as "not signed in" however good the token was.
 
 ---
 
@@ -218,8 +240,11 @@ GET /api/paths?q=forge     → ["crates/lazyman/src/forge.rs", ...]
 
 Cache the file list per poll; it changes about as often as the repo does.
 
-Three days for all four pieces, and they are independent — `## Scope` is the one with
-teeth, so build it first and stop there if the rest turns out not to be missed.
+**All four shipped.** `## Scope` matching is exact-path or anything beneath a directory
+entry, with no globs, and `crates/core` deliberately does not swallow `crates/core-extras/`.
+Outside a CI checkout there is no base to diff against, so scope reports as *not checked*
+rather than silently passing — a check that quietly does nothing is worse than one that
+fails.
 
 ---
 

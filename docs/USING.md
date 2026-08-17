@@ -167,13 +167,25 @@ database, or its network.
 ## Day to day
 
 ```sh
-lazyman chat 43 "use the existing helper in db.rs, don't add a new one"
+lazyman status                    # the queue, and what needs a person
+lazyman tui                       # the same, live, with keys
+lazyman chat 43 "..."             # argue with a change
+lazyman chat 43 @src/db.rs "..."  # ... with a file attached
+lazyman go 9                      # start implementing an approved plan
 ```
 
 Push back on a change from your terminal. lazyman does the work again with your objection
 in hand, re-runs the checks, and updates the PR. Your feedback is kept and applied to
 every future attempt on that issue, so you never have to make the same point twice — and
 it outranks the spec.
+
+`@path` attaches a file from your working copy; a directory sends its listing rather than
+its bytes. Tab completes `@paths` inside the TUI's chat prompt, and
+`lazyman completions bash|zsh|fish` prints a script for your shell — the paths come from
+the daemon's clone, so completion works for a repo you have never cloned.
+
+In the TUI, `e` opens the selected issue's spec in `$EDITOR` and saves it back with the
+same conflict detection the browser uses.
 
 `chat` on a quarantined issue releases it. That is the only way out, and it is
 deliberately manual: the failure counter exists to stop one poisoned issue crash-looping
@@ -201,6 +213,25 @@ back to merge rather than silently overwriting someone. Every change is recorded
 made it.
 
 ---
+
+## Hard issues
+
+An issue triage judges HARD is parked until someone replies with a plan. Claude grades that
+plan against the actual code and keeps asking until it holds up — the plan for one issue in
+development went through five rounds, with the estimate moving 3 → 8 → 11 → 12 → 13 days,
+a reason attached to each increase.
+
+Once approved, **`lazyman go <issue>`** implements it as a stack: one branch and one pull
+request per step of the plan, each based on the one below it. Nothing starts without that
+command.
+
+You can constrain where a change may go with a `## Scope` section in the spec — a list of
+files and directories. `lazyman check` fails a pull request that touches anything outside
+it. A directory entry covers everything beneath it; there are no globs, deliberately,
+because a scope a reviewer cannot evaluate by eye is not a scope.
+
+Put `lazyman: start in crates/core/` in an issue body to point triage at a starting place.
+That is a hint, not a boundary.
 
 ## Before you trust it
 
