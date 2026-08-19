@@ -111,6 +111,15 @@ approaches problems.
 
 ## 5. Run it
 
+`./docker/run.sh` does everything below — it reads `docker/run.env`, asks the forge for
+the default branch instead of assuming `main`, seeds the credentials, builds the image
+and starts the container. `./docker/run.sh logs` and `./docker/run.sh stop` do what they
+say. Prefer it; the raw command is here so you know what it runs.
+
+To run without a container at all, see *Locally, no container* in the README — same
+daemon, same variables, but you must set `LAZYMAN_CLAUDE_CONFIG_DIR` yourself or the CLI
+reads your `~/.claude` and a hook there shapes every verdict.
+
 ```sh
 docker run -d --name lazyman \
   -p 8080:8080 \
@@ -177,6 +186,7 @@ lazyman tui                       # the same, live, with keys
 lazyman chat 43 "..."             # argue with a change
 lazyman chat 43 @src/db.rs "..."  # ... with a file attached
 lazyman go 9                      # start implementing an approved plan
+lazyman stop 9                    # ... and park it again, keeping plan and commits
 ```
 
 Push back on a change from your terminal. lazyman does the work again with your objection

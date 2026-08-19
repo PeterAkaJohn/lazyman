@@ -200,6 +200,9 @@ spot them, auto-PRs would only industrialise the error.
 
 ## Dev environment
 
+A throwaway Gitea with your code in it and no real repository involved. Use this before
+pointing the daemon at anything you care about.
+
 ```sh
 ./docker/dev.sh          # gitea + a token + a seeded repo + issues + lazyman
 ./docker/dev.sh reset    # wipe it
@@ -217,18 +220,78 @@ set -a; . docker/.env; set +a
 LAZYMAN_BASE_URL=http://localhost:3000/api/v1 cargo test -p lazyman -- --ignored
 ```
 
-## Production
+## Running it
 
-Two environment variables differ. Nothing else.
+Two ways, same daemon. **Both need the Claude Code CLI logged in** (`claude` once, on
+this machine) and a fine-grained PAT for the watched repo — Issues, Contents and Pull
+requests read-write, Metadata read, nothing else.
+
+### In a container
 
 ```sh
-LAZYMAN_FORGE=github
-LAZYMAN_BASE_URL=https://api.github.com
-LAZYMAN_REPO=owner/name
-LAZYMAN_TOKEN=...          # fine-grained PAT: issues rw, contents rw, pull requests rw
-LAZYMAN_POLL_SECS=60
+cp docker/run.env.example docker/run.env    # fill in LAZYMAN_REPO and LAZYMAN_TOKEN
+./docker/run.sh                             # build, seed credentials, start
+./docker/run.sh logs
+./docker/run.sh stop
 ```
 
-Plus `LAZYMAN_CLONE_URL` (triage reads the repo) and `LAZYMAN_CLAUDE_CONFIG_DIR`.
+State lives in `~/.lazyman` and survives restarts. The script asks the forge for the
+default branch rather than assuming `main` — this repository is on `master`, and a PR
+opened against a branch that does not exist fails only after the model work is paid for.
+
+**The image must be able to build and test the repo it watches.** `verify` runs that
+repo's own commands, so a missing toolchain reads as a failing check: no PR ever opens
+and every EASY issue quarantines after three tries. `docker/Dockerfile` ships Rust,
+clippy and rustfmt because lazyman watches lazyman. A Node or Python target means editing
+that stage.
+
+### Locally, no container
+
+```sh
+cargo build --release -p lazyman
+
+mkdir -p ~/.lazyman/claude
+cp ~/.claude/.credentials.json ~/.lazyman/claude/   # credentials ONLY
+chmod 600 ~/.lazyman/claude/.credentials.json
+
+LAZYMAN_FORGE=github \
+LAZYMAN_BASE_URL=https://api.github.com \
+LAZYMAN_REPO=owner/name \
+LAZYMAN_TOKEN=$PAT \
+LAZYMAN_CLONE_URL="https://x-access-token:$PAT@github.com/owner/name.git" \
+LAZYMAN_BASE_BRANCH=master \
+LAZYMAN_WORKDIR=$HOME/.lazyman/clone \
+LAZYMAN_DB=$HOME/.lazyman/lazyman.db \
+LAZYMAN_CLAUDE_CONFIG_DIR=$HOME/.lazyman/claude \
+LAZYMAN_DASHBOARD_TOKEN=$(openssl rand -hex 16) \
+./target/release/lazyman
+```
+
+`LAZYMAN_CLAUDE_CONFIG_DIR` is not optional in practice. Without it the CLI reads your
+`~/.claude`, and a `SessionStart` hook there silently shapes every triage verdict — the
+machine this was built on has exactly such a hook. Copy the credentials file and nothing
+else: not `settings.json`, not hooks, not plugins.
+
+What you give up locally is the sandbox: `--dangerously-skip-permissions` runs as **you**
+rather than an unprivileged user in a throwaway filesystem. Fine while you are watching
+it. The container is doing real work the moment you leave it running unattended, which is
+the entire point of the thing.
+
+### Try it read-only first
+
+`calibrate` triages *closed* issues and prints each verdict next to what actually
+happened. It posts nothing — a read-only token is enough:
+
+```sh
+LAZYMAN_REPO=owner/name LAZYMAN_TOKEN=$PAT ... ./target/release/lazyman calibrate 30
+```
+
+Look for `EASY` on a row with many days or many comments. That is the miss that matters;
+everything else is cheap to be wrong about.
+
+### Every setting
+
+`docs/USING.md` has the full table, the token walkthrough, the CI gate and what to do
+when something looks wrong.
 
 lazyman never merges. There is no code path that merges.

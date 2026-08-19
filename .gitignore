@@ -3,3 +3,6 @@
 # dev environment secrets — minted by docker/dev.sh, never committed
 docker/.env
 docker/claude-config/
+
+# deployment config for docker/run.sh — holds a real token, never committed
+docker/run.env
