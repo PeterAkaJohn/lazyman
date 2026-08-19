@@ -181,7 +181,7 @@ async fn main() -> R<()> {
         return calibrate(ctx, n).await;
     }
 
-    ctx.say(format!("watching {repo} via {base}")).await;
+    ctx.say(format!("watching {repo} via {base}, polling every {}s", poll.as_secs())).await;
 
     tokio::spawn(daemon::pump(ctx.clone(), rx));
     daemon::replay(ctx.clone(), pending).await;
